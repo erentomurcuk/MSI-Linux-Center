@@ -295,7 +295,10 @@ msi-control selftest --yes --pr           # the same, printing a paste-ready PR 
 
 …or run `msi-control-gui` (also in your application menu as **MSI Linux Control**). It has
 eight sections, reached from a sidebar: Dashboard, Performance, Frequency,
-Undervolting, Fans, Battery, Profiles, Settings. The Frequency and Undervolting
+Undervolting, Fans, Battery, Profiles, Settings. The sidebar itself tucks
+away (`Ctrl+B`, or the chevron at the top-left corner, Notion-style) when
+you want the whole window for the readings, and it comes back the same way.
+The Frequency and Undervolting
 sections can be hidden from Settings by anyone who does not use them. The window,
 the menu entry and the tray all carry the same
 mark (MSI's red shield with **Tux** on it, and nothing else): it is built to be
@@ -364,7 +367,8 @@ tabs, so the window reads as one system at any size:
   right of the status bar, which is where it used to be printed as a message
   that the next poll overwrote.
 * **Keyboard first.** `Ctrl+1…8` move between sections, `Ctrl+R` re-reads
-  everything, `Ctrl+Q` quits. The fan-curve points can be placed and nudged
+  everything, `Ctrl+B` tucks the sidebar away or brings it back, `Ctrl+Q`
+  quits. The fan-curve points can be placed and nudged
   entirely from the keyboard.
 * **The tray icon is yours to ink.** It carries the hottest reading on the
   shield, tinted by the temperature band, and Settings can make it a flat white

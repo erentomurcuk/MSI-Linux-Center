@@ -76,6 +76,23 @@ it was made; the runbook convention is documented in `CONTRIBUTING.md`.
 
 ---
 
+## 2026-11-28 (late) - the tuck-away sidebar
+
+### Added
+- **The section list tucks out of the way, Notion-style.** A chevron at
+  the header's top-left corner (or `Ctrl+B`) hides the sidebar and gives
+  the whole window to the readings; the same chevron brings it back, so
+  returning never depends on remembering a shortcut, and the choice is
+  remembered like the window geometry. The icon is « while the list is
+  open and » while it is hidden, the direction the next click goes.
+  `Ctrl+1…8` keep working while it is hidden. Two glyphs joined the
+  ink-checked set, and the smoke test pins the toggle, the persistence
+  and the shortcut; the state lives in QSettings under `ui/sidebar`,
+  written unsynced like every other window preference, flushed at
+  close.
+
+---
+
 ## 2026-11-28 (night) - fewer words: the quiet Dashboard, "limit" instead of "cap"
 
 ### Removed

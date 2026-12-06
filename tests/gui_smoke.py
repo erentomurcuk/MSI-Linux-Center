@@ -418,7 +418,7 @@ def check_glyphs(win) -> None:
     rather than a bug.  Nothing else in the suite would notice.
     """
     names = [glyph for _label, glyph, _i in win.sidebar._entries]
-    names += ["refresh", "power", "warn"]
+    names += ["refresh", "power", "warn", "collapse", "expand"]
 
     def opaque(pm) -> int:
         img = pm.toImage()
@@ -428,12 +428,48 @@ def check_glyphs(win) -> None:
     for n in names:
         got = opaque(gui.glyph_pixmap(n, 18, "#ffffff"))
         assert got > 8, f"glyph {n!r} draws nothing ({got} opaque pixels)"
+
     # An unknown name is empty rather than an exception - so this check fails
     # loudly when a glyph is renamed, instead of the UI half-drawing.
     assert opaque(gui.glyph_pixmap("not-a-glyph", 18, "#ffffff")) == 0
     for b in win.sidebar.buttons:
         assert not b.icon().isNull(), "a nav row has no icon at all"
         assert not b.icon().pixmap(18, 18).isNull(), "nav icon is empty"
+
+
+def check_sidebar_toggle(win) -> None:
+    """The section list tucks away and comes back (Notion-style).
+
+    Pinned: the header's chevron always exists (bringing the list back
+    can never depend on remembering a shortcut), one click hides the list
+    and flips the icon to the direction the next click goes, the choice
+    lands in QSettings (a person who wants the space should not buy it
+    back on every launch), and Ctrl+B is wired.  The key is removed at
+    the end: this suite writes QSettings only into its scratch
+    XDG_CONFIG_HOME, and check_settings_persistence starts by asserting
+    no config file exists.
+    """
+    assert win.sidebar_visible, "the list must start out visible"
+    assert not win.sidebar.isHidden(), "the list is hidden at start"
+    assert "Hide the section list" in win.header.nav_btn.toolTip()
+    win.header.nav_btn.click()
+    assert win.sidebar.isHidden(), "the click did not tuck the list away"
+    assert not win.sidebar_visible
+    assert win._qs.value("ui/sidebar", type=bool) is False
+    assert "Show the section list" in win.header.nav_btn.toolTip()
+    # Ctrl+B is wired; the shortcut object is inspected rather than
+    # key-synthesised, because offscreen key events reach whatever has
+    # focus and the check would test focus, not the wiring.
+    keys = [c.key().toString() for c in win._cuts]
+    assert "Ctrl+B" in keys, keys
+    win.toggle_sidebar()
+    assert not win.sidebar.isHidden(), "toggle did not bring the list back"
+    assert win._qs.value("ui/sidebar", type=bool) is True
+    # leave nothing behind for the persistence check: the key is
+    # removed unsynced, because even an emptied settings file would sit
+    # on disk and that check asserts the file starts out absent
+    win._qs.remove("ui/sidebar")
+    assert not win.sidebar.isHidden()
 
 
 def check_nav_matches_tabs(win) -> None:
@@ -1734,6 +1770,7 @@ def main() -> int:
     check_theme_tokens()
     check_brand_mark()
     check_nav_matches_tabs(win)
+    check_sidebar_toggle(win)
     check_glyphs(win)
     check_type_scale(win)
     check_control_sizes(win)

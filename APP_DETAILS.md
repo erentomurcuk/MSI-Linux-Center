@@ -464,6 +464,8 @@ Banner   shown only when the daemon is offline (read-only warning)
 ─────────────────────────────────────────────────────────────
 Sidebar  Dashboard Performance Frequency Undervolting Fans
          Battery Profiles Settings
+         (tucks away whole: the header chevron or Ctrl+B; a window
+         preference, remembered like the geometry)
 NavStack the visible page
 Status   transient actions (left) · daemon + firmware (right, permanent)
 ```
@@ -768,6 +770,7 @@ It also pins the things that are invisible by construction:
 | `check_glyphs` | a typo in a sidebar page's `glyph` name: `glyph_pixmap` falls through its if-chain and returns a transparent pixmap, so the sidebar shows a label with a hole beside it |
 | `check_nav_matches_tabs` | a section with no nav entry (unreachable) or a nav entry with no section (a dead click) |
 | `check_type_scale` | the nine dashboard tiles disagreeing about `TYPE_DISPLAY`, or a card caption that is not `TYPE_CAPTION` bold |
+| `check_sidebar_toggle` | a sidebar that hides but cannot come back without a shortcut nobody remembers: the header chevron must always exist, flip with the state, persist the choice in QSettings, and be wired to Ctrl+B |
 | `check_control_sizes` | one control that is 10 px taller than its neighbour, the battery `Apply` bug, which is invisible as a bug in a screenshot because it just looks like the button is emphasised; plus the Dashboard's tiles no longer sharing one height and its columns no longer lining up, the wrapped-sub-line and wide-value bugs |
 | the battery-chip cases in `check_dashboard_facts` | a chip colour policy that is a decision, not a reading, pinned so it cannot quietly change |
 

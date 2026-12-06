@@ -708,6 +708,18 @@ def glyph_pixmap(name: str, size: int = 20, color: str = "#ffffff") -> QPixmap:
         p.drawArc(R(0.08, 0.12, 0.84, 0.84), 55 * 16, 250 * 16)
         p.drawLine(QPointF(pad + 0.5 * w, pad), QPointF(pad + 0.5 * w,
                                                        pad + 0.52 * w))
+    elif name in ("collapse", "expand"):          # the sidebar toggle
+        # Two chevrons: « to tuck the section list away, » to bring it
+        # back.  The pair reads as "slide" where a single arrow reads as
+        # "go back", which is the wrong promise for a panel toggle.
+        if name == "expand":
+            p.translate(s, 0)
+            p.scale(-1, 1)
+        for x in (0.36, 0.72):
+            p.drawLine(QPointF(pad + x * w, pad + 0.22 * w),
+                       QPointF(pad + (x - 0.26) * w, pad + 0.5 * w))
+            p.drawLine(QPointF(pad + (x - 0.26) * w, pad + 0.5 * w),
+                       QPointF(pad + x * w, pad + 0.78 * w))
     elif name == "bolt":                              # Performance
         path = QPainterPath()
         pts = [(0.58, 0.0), (0.16, 0.56), (0.44, 0.56), (0.36, 1.0),
@@ -4069,6 +4081,18 @@ class Header(QWidget):
         lay.setContentsMargins(SPACE * 2, 14, SPACE * 2, 14)
         lay.setSpacing(SPACE + 4)
 
+        # The section list tucks away (Notion-style): the button stays in
+        # the header, so bringing the list back never depends on
+        # remembering a shortcut, and it is the leftmost control because
+        # it owns the space to its right.
+        self.nav_btn = QPushButton()
+        self.nav_btn.setProperty("ghost", True)
+        self.nav_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.nav_btn.setCursor(Qt.PointingHandCursor)
+        self.nav_btn.clicked.connect(self.win.toggle_sidebar)
+        self.set_sidebar_state(self.win.sidebar_visible)
+        lay.addWidget(self.nav_btn)
+
         mark = QLabel()
         mark.setPixmap(brand_pixmap(36))
         mark.setToolTip("MSI Linux Control")
@@ -4120,6 +4144,19 @@ class Header(QWidget):
         lay.addWidget(self.quit_btn)
 
         self.set_online(None)
+
+    def set_sidebar_state(self, visible: bool) -> None:
+        """Point the toggle at what it will do, not at what it sees.
+
+        The icon is « while the list is open (click tucks it away) and »
+        while it is hidden, so the button always shows the direction of
+        the click, the same way Notion's chevron does.
+        """
+        self.nav_btn.setIcon(QIcon(glyph_pixmap(
+            "collapse" if visible else "expand", ICON_SM, THEME["text_dim"])))
+        self.nav_btn.setToolTip(
+            ("Hide the section list (Ctrl+B)" if visible
+             else "Show the section list (Ctrl+B)"))
 
     def set_online(self, online):
         if online is None:
@@ -4273,6 +4310,11 @@ class MainWindow(QMainWindow):
         # annoyance there is.  Scoped to this app and written only on a
         # real close, so a hide-to-tray never saves a hidden state.
         self._qs = QSettings("msi-control", "msi-control")
+        # The section list tucks out of the way (Notion-style) and the
+        # choice is a window preference like the tray's: read before the
+        # header exists, because the header's toggle button points at the
+        # state it will change.
+        self.sidebar_visible = self._qs.value("ui/sidebar", True, type=bool)
         # Tray preferences are the GUI's own, because they only concern this
         # window's icon, so they live in QSettings beside the geometry and
         # never in the daemon's config.  Read here, before the tray is built.
@@ -4330,6 +4372,7 @@ class MainWindow(QMainWindow):
         self.banner = Banner(self)
         self.model_banner = ModelBanner(self)
         self.sidebar = Sidebar(self)
+        self.sidebar.setVisible(self.sidebar_visible)
         self._rebuild_nav()
         self.tabs.currentChanged.connect(self.sidebar.sync)
         self.sidebar.sync(self.tabs.currentIndex())
@@ -4412,10 +4455,29 @@ class MainWindow(QMainWindow):
             sc.activated.connect(slot)
             return sc
         self._cuts = [cut("Ctrl+Q", self.quit_app),
-                      cut("Ctrl+R", self.poll_status)]
+                      cut("Ctrl+R", self.poll_status),
+                      cut("Ctrl+B", self.toggle_sidebar)]
         for i, (_label, _glyph, index) in enumerate(self._nav_entries):
             self._cuts.append(cut(
                 f"Ctrl+{i + 1}", lambda n=index: self.tabs.setCurrentIndex(n)))
+
+    def toggle_sidebar(self) -> None:
+        """Tuck the section list away or bring it back (Ctrl+B).
+
+        The Ctrl+1..8 shortcuts keep working while it is hidden, the
+        header's chevron is always one click away, and the choice is
+        remembered like the window geometry: a person who wants the
+        space should not buy it back on every launch.
+        """
+        self.sidebar_visible = not self.sidebar_visible
+        # No sync() here, the same rule as set_section_visible(): the
+        # value is flushed by the window's close, and a settings file
+        # created mid-session is a side effect no reader expects (the
+        # smoke suite's persistence check asserts the file starts
+        # absent).
+        self._qs.setValue("ui/sidebar", self.sidebar_visible)
+        self.sidebar.setVisible(self.sidebar_visible)
+        self.header.set_sidebar_state(self.sidebar_visible)
 
     # -- sections ------------------------------------------------------------
 
