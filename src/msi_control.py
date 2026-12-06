@@ -937,9 +937,19 @@ MUX_LABELS = {
 # depending on which front-end you were looking at.
 # --------------------------------------------------------------------------
 
-TEMP_OK_MAX = 50      # below this: cool
-TEMP_WARM_MAX = 70    # below this: warm
-TEMP_HOT_MAX = 85     # below this: hot, at/above: critical
+# The bands are anchored to this project's own reference curve, not to
+# desktop-server numbers: the GS66's firmware first ramps its fans at 58
+# and has them maxed by 85, and the CPU throttles near 100 (Tjmax). So
+# "cool" covers idle through ordinary work (below 65, fans barely
+# trying), "warm" is the firmware actively managing a real load (65-80,
+# nothing wrong), "hot" is approaching the curve's ceiling (80-90, loud
+# and worth watching), and only 90+ is "critical": the curve has already
+# given everything it has and throttling is the next thing the machine
+# does. The old 50/70/85 called a normal 60 °C idle-plus-load "warm" on
+# every card, which reads as a warning that is not one.
+TEMP_OK_MAX = 65      # below this: cool
+TEMP_WARM_MAX = 80    # below this: warm
+TEMP_HOT_MAX = 90     # below this: hot, at/above: critical
 
 # Stable band names, so a caller can pick its own colour if it needs to.
 BAND_COOL, BAND_WARM, BAND_HOT, BAND_CRIT = "cool", "warm", "hot", "critical"
@@ -1792,6 +1802,29 @@ def read_khz(path: str) -> int | None:
     return _khz(path)
 
 
+def _turbo_disabled():
+    """Is Turbo Boost off kernel-side? None when no knob is published.
+
+    The two spellings have opposite polarity: intel_pstate's `no_turbo`
+    is 1 when turbo is off, acpi-cpufreq's global `boost` is 0 when it
+    is. Naming this state matters because a disabled turbo lowers
+    cpuinfo_max_freq itself (to the CPU's max non-turbo ratio), so the
+    machine reads as "capped at 2.30 GHz" when no cap was ever set;
+    tuned's powersave profile does exactly that, and the front-ends
+    must say so rather than let their own honest number take the blame.
+    """
+    root = sysfs_root()
+    v = _khz(os.path.join(root, "devices", "system", "cpu",
+                          "intel_pstate", "no_turbo"))
+    if v is not None:
+        return v == 1
+    v = _khz(os.path.join(root, "devices", "system", "cpu",
+                          "cpufreq", "boost"))
+    if v is not None:
+        return v == 0
+    return None
+
+
 def cpufreq_facts() -> dict:
     """What the CPU frequency page and `msi-control freq` need.
 
@@ -1822,6 +1855,7 @@ def cpufreq_facts() -> dict:
                    else None,
         "min_khz_list": mins,
         "cur_khz_list": curs,
+        "turbo_disabled": _turbo_disabled(),
     }
 
 

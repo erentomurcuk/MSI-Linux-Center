@@ -247,7 +247,9 @@ all three follow the same rules (validate, serialise, read back):
 
 * **cpufreq sysfs** (`/sys/devices/system/cpu/cpufreq/policyN/
   scaling_max_freq`): the all-core cap. Facts come from `cpufreq_facts()`
-  (min/max hardware bounds, per-policy lists); `CpuFreq.set_all_max`
+  (min/max hardware bounds, per-policy lists, and `turbo_disabled`: a
+  kernel-side Turbo Boost off, which lowers `cpuinfo_max_freq` itself and
+  would otherwise read as a cap this app set); `CpuFreq.set_all_max`
   lifts a policy's `scaling_min_freq` when the requested max is below it,
   because cpufreq refuses a max under the floor. Not in `snapshot()` ever:
   the kernel resets the values at boot, so persisting them would be a lie.
@@ -468,9 +470,9 @@ Status   transient actions (left) · daemon + firmware (right, permanent)
 
 | Section | Contents |
 |---|---|
-| Dashboard | 9 stat tiles: CPU/GPU temp, CPU/GPU fan RPM, CPU speed (running, against the ceiling), CPU load (busy% with the 1-min load average), GPU speed (with its source named), memory (used of total) + Battery + Right now + System |
+| Dashboard | 9 stat tiles, one height and equal columns at any window size: CPU/GPU temp (the EC's own sensor, banded cool/warm/hot/critical at 65/80/90), CPU/GPU fan (RPM number, duty bar, both in the accent: a fan is not a temperature), CPU speed (running, against the ceiling), CPU load (busy% with the 1-min load average), GPU speed in GHz (with its source named), memory (used of total) + Battery + Right now + System |
 | Performance | shift mode buttons + Cooler Boost + **Graphics mode (MUX)** + panel overdrive (model-gated) + **Devices & keys**: webcam, fn/win key swap, super battery, one button per choice, dead with the reason when the firmware does not expose one |
-| Frequency | all-core max-frequency slider + four quick slots (a slot click applies immediately) + the per-core "running now" readout (one number when every core agrees, the honest list when they do not); values reset at reboot |
+| Frequency | all-core max-frequency slider + four quick slots (a slot click applies immediately) + the per-core "running now" readout (one number when every core agrees, the honest list when they do not) + a "turbo boost" row that names a kernel-side disable instead of letting the lowered ceiling read as the app's cap; values reset at reboot |
 | Undervolting | five plane offsets + Apply/Reset + the permanent BIOS-unlock notice + the app-startup set |
 | Fans | fan mode + draggable CPU/GPU curve canvases with factory ghost |
 | Battery | charge-limit slider + 60/80/100 presets + Apply/Revert |
@@ -713,7 +715,7 @@ value is a decision, not a draft.
 
 ## 9. Tests
 
-**`tests/test_msi_control.py`: 233 tests, offline, unprivileged, ~9 s.**
+**`tests/test_msi_control.py`: 235 tests, offline, unprivileged, ~9 s.**
 
 Runs the *real* daemon (Service + Unix socket server + protocol), the real
 validation and the real CLI as a subprocess, against a fake sysfs tree
@@ -766,7 +768,7 @@ It also pins the things that are invisible by construction:
 | `check_glyphs` | a typo in a sidebar page's `glyph` name: `glyph_pixmap` falls through its if-chain and returns a transparent pixmap, so the sidebar shows a label with a hole beside it |
 | `check_nav_matches_tabs` | a section with no nav entry (unreachable) or a nav entry with no section (a dead click) |
 | `check_type_scale` | the nine dashboard tiles disagreeing about `TYPE_DISPLAY`, or a card caption that is not `TYPE_CAPTION` bold |
-| `check_control_sizes` | one control that is 10 px taller than its neighbour, the battery `Apply` bug, which is invisible as a bug in a screenshot because it just looks like the button is emphasised |
+| `check_control_sizes` | one control that is 10 px taller than its neighbour, the battery `Apply` bug, which is invisible as a bug in a screenshot because it just looks like the button is emphasised; plus the Dashboard's tiles no longer sharing one height and its columns no longer lining up, the wrapped-sub-line and wide-value bugs |
 | the battery-chip cases in `check_dashboard_facts` | a chip colour policy that is a decision, not a reading, pinned so it cannot quietly change |
 
 **`make check`** runs the offline suite, the GUI smoke test and a syntax check

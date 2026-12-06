@@ -76,6 +76,59 @@ it was made; the runbook convention is documented in `CONTRIBUTING.md`.
 
 ---
 
+## 2026-11-28 (later) - the turbo-off readout, and a Dashboard sense pass
+
+### Added
+- **A kernel-side Turbo Boost disable is named, not blamed.** The `freq`
+  facts now carry `turbo_disabled` (intel_pstate's `no_turbo`, with
+  acpi-cpufreq's global `boost` as the other spelling), because a disabled
+  turbo lowers `cpuinfo_max_freq` itself and the honest ceiling then reads
+  like a cap this app set. Found live: tuned's `powersave` profile had
+  disabled turbo, every tile said "capped at 2.30 GHz", and nothing said
+  who did it. Now `msi-control freq` prints a `turbo boost` line
+  ("disabled (the hardware range above is the CPU's non-turbo ratio;
+  typically a tuned/powersave profile)"), `status` appends the same
+  explanation to its Freq line, and the Frequency page carries a
+  "turbo boost" row, warm-coloured when off. The app still never touches
+  the turbo knob; it only names the state.
+
+### Changed
+- **The temperature bands are anchored to this firmware's own fan curve.**
+  Cool / warm / hot / critical now start at 65 / 80 / 90 °C instead of
+  50 / 70 / 85: the GS66's firmware first ramps its fans at 58 and has
+  them maxed by 85, so a normal 60 °C working laptop is "cool", not a
+  wall of amber. The old bands read as a warning that was not one.
+- **The fan tiles stopped wearing the temperature's colour.** The CPU
+  fan / GPU fan cards painted their RPM number and duty bar with the
+  sibling temperature's band colour, so a warm chip made a healthy fan
+  look alarmed; they now wear the accent like every other
+  not-a-temperature reading. The sub-line says "duty 48%" instead of
+  "RPM · fan 48%": the card is already named "CPU fan".
+- **The GPU tile prints GHz, like the CPU tile beside it.** "1247 MHz"
+  at display size was 60 px wider than any other value, which is what
+  kept the Dashboard's columns from lining up on windows smaller than
+  ~1100 px, and the two speed tiles disagreed about units.
+- **The Dashboard's tiles are one height and its columns one width.**
+  A sub-line that wrapped to two lines made its row 18 px taller than
+  the row above it, and content-hugging columns sat up to 40 px apart;
+  every tile now reserves one extra body line and the four columns share
+  a minimum, so the grid stays composed at any window size down to the
+  940 px minimum (measured, not eyeballed, and pinned in the smoke
+  test). The temperature cards carry a tooltip naming their sensor:
+  msi-ec's `realtime_temperature`, the firmware's own reading, the one
+  the fan loop steers by (a few degrees under coretemp's per-core
+  sensors, which see throttle-relevant heat instead).
+
+### Fixed
+- **Two tests depended on the host's video driver.** The NVML merge
+  check asserted the kernel DRM walk answers nothing, and the GUI smoke
+  asserted the same through the tile: both passed until this laptop's
+  i915 started publishing a clock, and then failed with no code change
+  at all. The walk is now patched in both, because a suite that flips
+  with the host is not a regression guard.
+
+---
+
 ## 2026-11-28 (full pass) - head-to-toe audit: EC read races, half-applied frequency caps, and the machine-wide readings on the Dashboard
 
 ### Added

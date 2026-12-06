@@ -191,10 +191,16 @@ def print_status(st: dict, as_json: bool = False):
     cur = sysf.get("cpu_cur_khz")
     if cur:
         cap = freq.get("max_khz")
+        note = dim(f", capped at {core.khz_to_ghz(cap)} GHz") if cap else ""
+        if freq.get("turbo_disabled"):
+            # A kernel-side turbo disable lowers cpuinfo_max_freq itself,
+            # so the honest ceiling above reads like a cap this app set.
+            # Name the cause instead (tuned's powersave profile is the
+            # usual writer; this app never touches the turbo knob).
+            note += yellow("  (Turbo Boost disabled kernel-side: "
+                           "the hardware ceiling itself is lower)")
         print(f"{bold('Freq')}   running at "
-              f"{cyan(core.khz_to_ghz(cur))} GHz"
-              + (dim(f", capped at {core.khz_to_ghz(cap)} GHz")
-                 if cap else ""))
+              f"{cyan(core.khz_to_ghz(cur))} GHz" + note)
     mem = sysf.get("mem")
     if mem and mem.get("total_kib"):
         gib = 1_048_576.0
@@ -744,6 +750,14 @@ def _freq_show(args):
               + " GHz")
     print(f"  hardware range  {core.khz_to_ghz(facts.get('cpuinfo_min_khz'))}"
           f"..{core.khz_to_ghz(facts.get('cpuinfo_max_khz'))} GHz")
+    td = facts.get("turbo_disabled")
+    if td is not None:
+        if td:
+            print(yellow("  turbo boost     disabled (the hardware range "
+                         "above is the CPU's non-turbo ratio; typically a "
+                         "tuned/powersave profile)"))
+        else:
+            print("  turbo boost     enabled")
     print(dim(f"  {facts.get('policies')} policies; values reset at reboot"))
 
 

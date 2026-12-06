@@ -11,7 +11,9 @@ does on Windows, on Linux, without Dragon Center:
 * **Custom fan curves**: 6 temperature thresholds × 7 speed levels per fan,
   edited by dragging points on a graph.
 * **CPU frequency cap**: one slider caps every core's maximum frequency at
-  once, with four quick slots for the caps you actually use.
+  once, with four quick slots for the caps you actually use, and a readout
+  that names a kernel-side Turbo Boost disable instead of letting a lowered
+  hardware ceiling read as a cap the app set.
 * **Intel undervolting**: the ThrottleStop voltage offsets (core, GPU,
   cache, uncore, analog I/O) through MSR `0x150`; volatile by design, gated
   behind a config switch, needs the BIOS unlocked (the page says how).
@@ -28,7 +30,10 @@ does on Windows, on Linux, without Dragon Center:
 * **Live monitoring**: CPU/GPU temperature, fan duty and **RPM**, plus what
   the kernel knows for free: the CPU's current running speed, the 1-minute
   load average, the GPU's clock when the driver publishes one, and memory in
-  use. Those are world-readable interfaces, so they keep working with the
+  use. The temperatures are the EC's own sensors (the driver's
+  `realtime_temperature`), the same readings the firmware's fan curve steers
+  by, so they can sit a few degrees under per-core tools such as coretemp.
+  Those are world-readable interfaces, so they keep working with the
   daemon down. The CPU-busy percentage (and, on NVIDIA proprietary graphics,
   the GPU clock) has a catch: busy% needs two `/proc/stat` samples only the
   daemon's lifetime makes possible, and the NVIDIA clock lives in NVML,
@@ -328,7 +333,10 @@ tabs, so the window reads as one system at any size:
   pick, because the mark is the brand rather than a setting. The
   green→amber→orange→red band is reserved for temperature, so a red bar always
   means *hot* and never *chosen*, which is why the battery tile, a percentage
-  and not a temperature, wears the accent instead. The offline banner and the
+  and not a temperature, wears the accent instead. The band thresholds are
+  anchored to the firmware's own fan curve (cool below 65, where the fans
+  start working; critical at 90, where the curve has already maxed out), so
+  a working laptop is not a wall of amber. The offline banner and the
   offline pill share one red, because they describe one condition.
 * **Light and dark themes from one token set each.** The theme follows your
   desktop's colour scheme; set `MSI_THEME=light` or `MSI_THEME=dark` to force
@@ -646,7 +654,7 @@ src/msi-control        CLI (status · detect · monitor · mode · fan · boost 
 src/msi-control-gui           PySide6 GUI
 models/<id>/model.json one laptop model: the per-model EC map + features
 models/README.md       the model-file format, field by field
-tests/test_msi_control.py     233 offline tests: fake sysfs + RAM-backed EC
+tests/test_msi_control.py     235 offline tests: fake sysfs + RAM-backed EC
 tests/gui_smoke.py     headless GUI construction + behaviour + screenshots
 tests/shots/           committed screenshots: dark, and light/ beside it
 tools/                 hardware probes (need root) + fixup/recapture helpers
@@ -665,7 +673,7 @@ LICENSE                GPL-2.0-or-later (the whole program)
 ### Tests
 
 ```bash
-python3 tests/test_msi_control.py                     # 233 tests, no root, no hardware
+python3 tests/test_msi_control.py                     # 235 tests, no root, no hardware
 QT_QPA_PLATFORM=offscreen python3 tests/gui_smoke.py   # needs PySide6
 
 make check                                     # both of the above + a syntax check

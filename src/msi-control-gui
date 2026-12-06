@@ -95,9 +95,9 @@ from PySide6.QtCore import (QObject, QPointF, QRectF, QSettings, QSize, Qt,
                             QTimer, Signal)
 # QLocalServer/QLocalSocket live in Qt Network, not Core, since Qt 5.
 from PySide6.QtNetwork import QLocalServer, QLocalSocket          # noqa: E402
-from PySide6.QtGui import (QBrush, QColor, QFont, QIcon, QKeySequence,
-                           QLinearGradient, QPainter, QPainterPath, QPalette,
-                           QPen, QPixmap, QShortcut)
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon,
+                           QKeySequence, QLinearGradient, QPainter,
+                           QPainterPath, QPalette, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow,
@@ -166,6 +166,11 @@ H_SPIN = 19           # → also 36 px: a spin box adds 3 px of its own
 H_SLIDER = 28         # the charge slider's touch target (a slider, not a
                       # button; the handle needs room the text does not)
 H_BAR = 6             # the stat tiles' progress bar
+W_TILE_MIN = 140      # a Dashboard column's minimum: below every card's
+                      # natural minimum once the sub-lines were shortened,
+                      # so it only ever raises the narrow columns to match
+                      # their neighbours (and never adds a scrollbar: four
+                      # of these plus the gaps fit the 940 px minimum window)
 ICON_SM = 16          # every icon drawn in a row of text, so none of them
                       # can make its own row taller than the text beside it
 
@@ -1332,6 +1337,15 @@ class StatCard(Card):
         self.box.addWidget(self.bar)
         self.box.addWidget(self.sub)
         self.box.addStretch(1)
+        # One height for every tile: a sub-line that wraps to two lines is
+        # exactly one body line taller than one that does not, and two
+        # rows of otherwise identical tiles reading as different sizes at
+        # smaller windows is the kind of wrong a screenshot cannot argue
+        # with.  Reserving that one line on every tile keeps the grid
+        # composed at any width; the stretches above centre the content,
+        # so a short sub-line spends the space as breathing room.
+        fm = QFontMetrics(ui_font(TYPE_BODY))
+        self.setMinimumHeight(self.sizeHint().height() + fm.lineSpacing())
 
     def set_chip(self, text: str, colour: str | None = None) -> None:
         if not text:
@@ -1759,7 +1773,13 @@ class DashboardTab(QWidget):
         grid.addWidget(self.battery, 2, 0, 1, 2)
         self.modes = Card("Right now")
         grid.addWidget(self.modes, 2, 2, 1, 2)
+        # Equal columns at any window width: without a shared minimum the
+        # four columns hug their content, and a card with a longer sub-line
+        # used to sit 40 px wider than its neighbour in the same row.  The
+        # stretch above then distributes the leftover space evenly on top
+        # of unequal floors, so the row kept four accidental widths.
         for c in range(4):
+            grid.setColumnMinimumWidth(c, W_TILE_MIN)
             grid.setColumnStretch(c, 1)
         lay.addLayout(grid)
 
@@ -1795,6 +1815,16 @@ class DashboardTab(QWidget):
                       temp_color(t),
                       chip=(band or "").capitalize(),
                       chip_colour=temp_color(t))
+        # Where the temperature comes from, on the card that shows it: the
+        # EC's own sensor, the same one the firmware's fan loop steers by,
+        # so it can read a few degrees under coretemp's per-core sensors
+        # (which see throttle-relevant heat, not the fan-control target).
+        # A tooltip because the card itself stays a number, a bar, a chip.
+        for card in (self.cpu, self.gpu):
+            card.setToolTip(
+                "The firmware's own sensor (msi-ec realtime_temperature), "
+                "the reading the fan curve steers by. Per-core digital "
+                "sensors can read a few degrees higher.")
         for card, d in ((self.cpu_rpm, cpu), (self.gpu_rpm, gpu)):
             rpm = d.get("rpm")
             pct = d.get("fan_pct")
@@ -1807,12 +1837,17 @@ class DashboardTab(QWidget):
                        "tachometer")
                 card.show("?", None, sub, COL_DEAD)
             else:
-                # The bar is fan duty, the number is RPM.  Say so.  With the
-                # sub-line just reading "RPM" the bar's meaning was anyone's
-                # guess, and it does not track the number beside it.
-                card.show(f"{rpm:,}", (pct / 100.0) if pct is not None else None,
-                          f"RPM · fan {pct}%" if pct is not None else "RPM",
-                          temp_color(d.get("temp")))
+                # The bar is fan duty, the number is RPM.  Say so, and
+                # nothing else: the card is named "CPU fan", so the old
+                # "RPM · fan 48%" said "fan" twice while the bar's meaning
+                # stayed a guess.  The colour is the accent, not the
+                # temperature's: a warm chip must not paint a healthy fan
+                # amber, or four tiles shout on a machine doing nothing -
+                # the temperature cards beside these already carry the heat.
+                card.show(f"{rpm:,}",
+                          (pct / 100.0) if pct is not None else None,
+                          f"duty {pct}%" if pct is not None else "RPM",
+                          THEME["accent"])
         self._refresh_sys(st)
 
         bat = st.get("battery") or {}
@@ -1922,7 +1957,10 @@ class DashboardTab(QWidget):
             self.cpu_hz.show(
                 f"{core.khz_to_ghz(cur)} GHz",
                 (cur / ceiling) if ceiling else None,
-                (f"running · cap {core.khz_to_ghz(cap)} GHz" if cap
+                # The value already says the running speed; the sub-line's
+                # one job is the cap (short, so the tile stays narrow
+                # enough for the column minimums to equalise).
+                (f"cap {core.khz_to_ghz(cap)} GHz" if cap
                  else "running now"),
                 THEME["accent"])
         else:
@@ -1960,7 +1998,12 @@ class DashboardTab(QWidget):
             sub = g.get("source") or "GPU"
             if g.get("util_pct") is not None:
                 sub += f" · {g['util_pct']}% busy"
-            self.gpu_hz.show(f"{g['mhz']} MHz", None, sub, THEME["accent"])
+            # The same GHz format as the CPU tile beside it: "1247 MHz" at
+            # display size was 60 px wider than any other value, which is
+            # what kept the dashboard's columns from ever lining up at
+            # window sizes below ~1100 px.
+            self.gpu_hz.show(
+                f"{g['mhz'] / 1000:.2f} GHz", None, sub, THEME["accent"])
         else:
             self.gpu_hz.show(
                 "?", None,
@@ -2394,7 +2437,8 @@ class CpuFreqTab(QWidget):
 
         card = Card("Maximum frequency")
         self.rows = {}
-        for label in ("all cores at", "running now", "hardware range"):
+        for label in ("all cores at", "running now", "hardware range",
+                      "turbo boost"):
             row, v = kv_row(label, card, selectable=True)
             card.box.addLayout(row)
             self.rows[label] = v
@@ -2595,6 +2639,8 @@ class CpuFreqTab(QWidget):
             self.rows["all cores at"].setText("unavailable")
             self.rows["running now"].setText("-")
             self.rows["hardware range"].setText("-")
+            self.rows["turbo boost"].setText("-")
+            self.rows["turbo boost"].setStyleSheet("")
             self.slider.setEnabled(False)
             self.apply_btn.setEnabled(False)
             self.revert_btn.setEnabled(False)
@@ -2635,6 +2681,22 @@ class CpuFreqTab(QWidget):
         self.rows["hardware range"].setText(
             f"{core.khz_to_ghz(lo)}..{core.khz_to_ghz(hi)} GHz "
             f"({f.get('policies')} cores)")
+        # A kernel-side turbo disable lowers cpuinfo_max_freq itself, so
+        # the range above reads like a cap this app set. Naming the state
+        # (warm, because it is worth noticing) is the difference between
+        # "why am I capped at 2.3 GHz" and an answer; this app never
+        # touches the turbo knob, tuned's powersave profile typically did.
+        td = f.get("turbo_disabled")
+        if td is None:
+            self.rows["turbo boost"].setText("-")
+            self.rows["turbo boost"].setStyleSheet("")
+        elif td:
+            self.rows["turbo boost"].setText(
+                "off (kernel): range above is the non-turbo ratio")
+            self.rows["turbo boost"].setStyleSheet(f"color:{COL_WARM};")
+        else:
+            self.rows["turbo boost"].setText("on")
+            self.rows["turbo boost"].setStyleSheet("")
         # Endpoints are rebuilt only when the range actually moved: the
         # poll runs every 1.5 s, and a needless deleteLater-churn on the
         # scale labels is visible as a flicker with nothing to say.

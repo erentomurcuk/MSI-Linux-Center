@@ -61,7 +61,8 @@ FAKE = {
              "max_khz": 4_000_000, "min_khz": 800_000,
              "max_khz_list": [4_000_000] * 8,
              "min_khz_list": [800_000] * 8,
-             "cur_khz_list": [3_500_000] * 8},
+             "cur_khz_list": [3_500_000] * 8,
+             "turbo_disabled": False},
     "overdrive": {"supported": True, "on": False},
     "sys": {"cpu_cur_khz": 3_500_000, "cpuinfo_max_khz": 5_000_000,
             "cpu_busy_pct": 37.5, "loadavg": 1.24,
@@ -382,6 +383,29 @@ def check_control_sizes(win) -> None:
     assert eff(hero) > rung, \
         "the cooler-boost button is not oversized any more"
     assert win.batt.slider.minimumHeight() == gui.H_SLIDER
+
+    # The Dashboard's tiles are one height and its columns one width.  A
+    # sub-line that wraps to two lines used to make its row 18 px taller
+    # than the row above it, and a long value ("1247 MHz") used to hold its
+    # column 40 px wider than its neighbours: the grid read as four
+    # accidental widths and three accidental heights, which is invisible
+    # as a bug in a screenshot and just looks sloppy.  Measured at the
+    # window's own default size, after a refresh, because none of this is
+    # visible until the layout has run.
+    win.resize(1180, 780)
+    QApplication.instance().processEvents()
+    win._refresh(FAKE)
+    QApplication.instance().processEvents()
+    tiles = [getattr(win.dash, n) for n in
+             ("cpu", "gpu", "cpu_rpm", "gpu_rpm", "cpu_hz", "cpu_load",
+              "gpu_hz", "memory")]
+    hs = {t.height() for t in tiles}
+    assert hs == {max(hs)}, f"the tiles are {sorted(hs)} px tall, not one"
+    ws = [win.dash.cpu.width(), win.dash.gpu.width(),
+          win.dash.cpu_rpm.width(), win.dash.gpu_rpm.width()]
+    assert max(ws) - min(ws) <= 2, f"the columns are {ws} wide, not one"
+    assert win.dash.battery.height() == win.dash.modes.height(), \
+        "the two wide cards no longer share a row height"
 
 
 
@@ -814,6 +838,22 @@ def check_frequency_page(win) -> None:
         and "3.50" in f.rows["running now"].text(), \
         f.rows["running now"].text()
     win._refresh(FAKE)
+    # The turbo row: a kernel-side disable lowers the hardware range
+    # itself, so the page must name the state rather than let its own
+    # honest numbers read as a cap it set (tuned's powersave profile is
+    # the usual writer; this app never touches the knob).
+    assert f.rows["turbo boost"].text() == "on", f.rows["turbo boost"].text()
+    assert "color" not in f.rows["turbo boost"].styleSheet()
+    st = {**FAKE, "freq": dict(FAKE["freq"], turbo_disabled=True)}
+    win._refresh(st)
+    assert "off (kernel)" in f.rows["turbo boost"].text(), \
+        f.rows["turbo boost"].text()
+    assert f"color:{gui.COL_WARM}" in f.rows["turbo boost"].styleSheet()
+    st = {**FAKE, "freq": {k: v for k, v in FAKE["freq"].items()
+                           if k != "turbo_disabled"}}
+    win._refresh(st)
+    assert f.rows["turbo boost"].text() == "-", f.rows["turbo boost"].text()
+    win._refresh(FAKE)
 
     f.slider.setValue(3_000_000 // gui.FREQ_STEP_KHZ)
     assert f.apply_btn.isEnabled() and f.revert_btn.isEnabled()
@@ -957,11 +997,18 @@ def check_dashboard_facts(win) -> None:
     info = win.batt.info.text()
     assert "health ≈ 91% of design" in info, info
     assert "37 cycles" in info, info
-    # The fan cards show RPM as the number and duty as the bar; the label has
-    # to say so or the bar's meaning is a guess.
-    assert "RPM" in win.dash.cpu_rpm.sub.text(), win.dash.cpu_rpm.sub.text()
-    assert "fan 48%" in win.dash.cpu_rpm.sub.text(), win.dash.cpu_rpm.sub.text()
+    # The fan cards show RPM as the number and duty as the bar; the label
+    # has to say so or the bar's meaning is a guess.  "duty", not "fan": the
+    # card is already named "CPU fan", so the old "RPM · fan 48%" said
+    # "fan" twice while the bar stayed unexplained.
+    assert "duty 48%" in win.dash.cpu_rpm.sub.text(), \
+        win.dash.cpu_rpm.sub.text()
     assert win.dash.cpu_rpm.value.text() == "2,290", win.dash.cpu_rpm.value.text()
+    # The fan cards wear the accent, not the temperature colour: a warm
+    # chip must not paint a healthy fan amber, or four tiles shout on a
+    # machine doing nothing.  The temperature cards carry the heat.
+    assert f"color:{gui.THEME['accent']}" in \
+        win.dash.cpu_rpm.value.styleSheet(), win.dash.cpu_rpm.value.styleSheet()
 
     # The temperature cards carry the temperature, its bar and its band, and
     # nothing else: the duty number belongs to the fan cards beside them, and
@@ -969,12 +1016,19 @@ def check_dashboard_facts(win) -> None:
     # sub-line is hidden as well as blank, so it does not reserve a row.
     # The band chip is sentence case ("Warm", not "WARM"): on the quiet
     # surfaces of this UI a chip is a small label, and the all-caps shout
-    # was the old badge look.
+    # was the old badge look.  The card also carries, as a tooltip, where
+    # its one number comes from: the EC's own sensor, which is the reading
+    # the fan loop steers by, and which is why it can sit a few degrees
+    # under coretemp.
     for card in (win.dash.cpu, win.dash.gpu):
         assert card.sub.text() == "", card.sub.text()
         assert not card.sub.isVisible(), "an empty sub-line still takes space"
-        assert card.chip.text() in ("Cool", "Warm", "Hot", "Critical"), \
-            card.chip.text()
+        # 62 °C and 55 °C are a working laptop, not a warning: the bands
+        # start at 65 because that is where this firmware's own fan curve
+        # starts ramping.
+        assert card.chip.text() == "Cool", card.chip.text()
+        assert f"color:{gui.COL_OK}" in card.value.styleSheet()
+        assert "realtime_temperature" in card.toolTip(), card.toolTip()
 
     # The kernel-backed tiles: CPU speed shows what the cores run at now
     # against the hardware ceiling, the GPU clock names the source it came
@@ -985,7 +1039,7 @@ def check_dashboard_facts(win) -> None:
         win.dash.cpu_hz.value.text()
     assert "cap 4.00 GHz" in win.dash.cpu_hz.sub.text(), \
         win.dash.cpu_hz.sub.text()
-    assert win.dash.gpu_hz.value.text() == "1247 MHz", \
+    assert win.dash.gpu_hz.value.text() == "1.25 GHz", \
         win.dash.gpu_hz.value.text()
     assert "AMD GPU" in win.dash.gpu_hz.sub.text(), \
         win.dash.gpu_hz.sub.text()
@@ -1020,10 +1074,19 @@ def check_dashboard_facts(win) -> None:
         and "needs the daemon" in win.dash.cpu_load.sub.text(), \
         win.dash.cpu_load.sub.text()
     st = dict(FAKE, sys=dict(FAKE["sys"], gpu=None))
-    win._refresh(st)
-    assert win.dash.gpu_hz.value.text() == "?", win.dash.gpu_hz.value.text()
-    assert "no GPU clock" in win.dash.gpu_hz.sub.text(), \
-        win.dash.gpu_hz.sub.text()
+    # The kernel DRM walk behind a payload-less GPU reading is the host's
+    # business (this laptop's iGPU answers it, sometimes): patched here so
+    # the check says the app refuses to guess, whatever machine runs it.
+    real_walk = gui.core.gpu_clock
+    gui.core.gpu_clock = lambda: None
+    try:
+        win._refresh(st)
+        assert win.dash.gpu_hz.value.text() == "?", \
+            win.dash.gpu_hz.value.text()
+        assert "no GPU clock" in win.dash.gpu_hz.sub.text(), \
+            win.dash.gpu_hz.sub.text()
+    finally:
+        gui.core.gpu_clock = real_walk
     st = dict(FAKE, sys={"cpu_cur_khz": None, "cpuinfo_max_khz": None,
                          "gpu": None, "mem": None})
     win._refresh(st)
@@ -1042,14 +1105,16 @@ def check_nvml_tile(win) -> None:
     the check is deterministic on any host.
     """
     real = gui.core.nvml_gpu_clock
+    real_walk = gui.core.gpu_clock
     st = dict(FAKE, sys=dict(FAKE["sys"], gpu=None))
+    gui.core.gpu_clock = lambda: None      # the host's DRM walk, pinned out
     win._refresh(st)
     assert win.dash.gpu_hz.value.text() == "?", win.dash.gpu_hz.value.text()
     gui.core.nvml_gpu_clock = lambda: {
         "mhz": 1710, "source": "NVIDIA GPU (NVML)", "util_pct": 61}
     try:
         win._refresh(st)
-        assert win.dash.gpu_hz.value.text() == "1710 MHz", \
+        assert win.dash.gpu_hz.value.text() == "1.71 GHz", \
             win.dash.gpu_hz.value.text()
         assert "NVIDIA GPU (NVML)" in win.dash.gpu_hz.sub.text(), \
             win.dash.gpu_hz.sub.text()
@@ -1057,6 +1122,7 @@ def check_nvml_tile(win) -> None:
             win.dash.gpu_hz.sub.text()
     finally:
         gui.core.nvml_gpu_clock = real
+        gui.core.gpu_clock = real_walk
     win._refresh(FAKE)
 
     # The battery chip names the state and colours it by whether that state

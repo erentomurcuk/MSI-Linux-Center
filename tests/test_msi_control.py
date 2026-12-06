@@ -698,11 +698,16 @@ class TestDiffHelpers(unittest.TestCase):
         self.assertEqual(core.curve_points_changed(a, b), 6)
 
     def test_temp_band_edges(self):
+        # The thresholds are anchored to the reference firmware's own fan
+        # curve (first knee 58, maxed by 85, Tjmax ~100): 65 is where the
+        # fans start doing real work, 90 where the curve is maxed and the
+        # machine is on its own.
         self.assertEqual(core.temp_band(None), None)
-        self.assertEqual(core.temp_band(49), core.BAND_COOL)
-        self.assertEqual(core.temp_band(50), core.BAND_WARM)
-        self.assertEqual(core.temp_band(70), core.BAND_HOT)
-        self.assertEqual(core.temp_band(85), core.BAND_CRIT)
+        self.assertEqual(core.temp_band(64), core.BAND_COOL)
+        self.assertEqual(core.temp_band(65), core.BAND_WARM)
+        self.assertEqual(core.temp_band(79), core.BAND_WARM)
+        self.assertEqual(core.temp_band(80), core.BAND_HOT)
+        self.assertEqual(core.temp_band(90), core.BAND_CRIT)
 
 
 class TestCurves(DaemonTest):
@@ -2089,6 +2094,56 @@ class TestFrequency(DaemonTest):
         self.assertEqual(st["freq"]["cpuinfo_max_khz"], 5100000)
         self.assertEqual(st["freq"]["max_khz"], 5100000)
 
+    def test_a_kernel_turbo_disable_is_named_not_blamed(self):
+        # intel_pstate's no_turbo=1 lowers cpuinfo_max_freq itself (to
+        # the CPU's non-turbo ratio), so the honest ceiling then reads
+        # like a cap this app set. The facts must carry the state so the
+        # front-ends can say who did it (tuned's powersave profile is
+        # the usual writer; this app never touches the knob).
+        path = os.path.join(self.sysfs, "devices", "system", "cpu",
+                            "intel_pstate", "no_turbo")
+        write(path, "1\n")
+        try:
+            st = self.call({"cmd": "status"})
+            self.assertTrue(st["freq"]["turbo_disabled"])
+            proc = self.run_cli("freq")
+            self.assertIn("turbo boost", proc.stdout)
+            self.assertIn("disabled", proc.stdout)
+            self.assertIn("non-turbo ratio", proc.stdout)
+            # and the status line says who lowered the ceiling instead
+            # of printing a bare cap that reads as this app's doing
+            os.environ["MSI_NO_NVML"] = "1"
+            try:
+                proc = self.run_cli("status")
+            finally:
+                os.environ.pop("MSI_NO_NVML", None)
+            self.assertIn("Turbo Boost disabled kernel-side", proc.stdout)
+            write(path, "0\n")
+            self.call({"cmd": "status"})          # daemon re-reads facts
+            proc = self.run_cli("freq")
+            self.assertIn("enabled", proc.stdout)
+        finally:
+            os.remove(path)
+        # no knob published (the fixture default): unknown, never guessed
+        self.assertIsNone(self.call({"cmd": "status"})["freq"]
+                          ["turbo_disabled"])
+
+    def test_the_acpi_cpufreq_boost_spelling_flips_polarity(self):
+        # The global boost file is 0 when turbo is off, the opposite of
+        # intel_pstate's no_turbo; one probe must not mix them up.
+        path = os.path.join(self.sysfs, "devices", "system", "cpu",
+                            "cpufreq", "boost")
+        write(path, "0\n")
+        try:
+            self.assertTrue(core.cpufreq_facts()["turbo_disabled"])
+        finally:
+            os.remove(path)
+        write(path, "1\n")
+        try:
+            self.assertFalse(core.cpufreq_facts()["turbo_disabled"])
+        finally:
+            os.remove(path)
+
     def test_set_all_max_reads_back_on_every_policy(self):
         out = self.call({"cmd": "freq", "action": "set", "max_khz": 3500000})
         self.assertEqual(out["max_khz"], 3500000)
@@ -2770,7 +2825,19 @@ class TestNvmlClock(unittest.TestCase):
             core.gpu_clock_with_nvml({"mhz": 300, "source": "Intel iGPU"},
                                      nvml=lambda: None)["mhz"], 300)
         # No payload either: the local kernel walk is the last resort.
-        self.assertIsNone(core.gpu_clock_with_nvml(None, nvml=lambda: None))
+        # Patched, not asserted against the real /sys: a host whose iGPU
+        # publishes a clock (this one does, sometimes) would otherwise
+        # turn this suite's green red with no code change at all. The
+        # walk itself is tested against the fixture sysfs elsewhere.
+        with mock.patch.object(core, "gpu_clock", return_value=None):
+            self.assertIsNone(
+                core.gpu_clock_with_nvml(None, nvml=lambda: None))
+        with mock.patch.object(core, "gpu_clock",
+                               return_value={"mhz": 350,
+                                              "source": "Intel iGPU"}):
+            self.assertEqual(
+                core.gpu_clock_with_nvml(None, nvml=lambda: None)["mhz"],
+                350)
         # A probe that answers with no clock counts as no answer.
         self.assertEqual(
             core.gpu_clock_with_nvml({"mhz": 300, "source": "Intel iGPU"},
