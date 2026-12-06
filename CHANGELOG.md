@@ -76,6 +76,45 @@ it was made; the runbook convention is documented in `CONTRIBUTING.md`.
 
 ---
 
+## 2026-11-28 (night) - fewer words: the quiet Dashboard, "limit" instead of "cap"
+
+### Removed
+- **The band words.** The temperature tiles no longer carry their
+  "Cool" / "Warm" / "Hot" / "Critical" chips: the colour already says
+  the band, a word under a number that says 62 told nobody anything,
+  and a chip is a label the eye must read while the colour is the thing
+  it reads first. The band thresholds (65/80/90) and the colour
+  mapping are unchanged; the battery's state chip stays, because
+  "Charging" / "Not charging" is a fact the colour does not carry.
+- **The fan tiles' captions.** The sub-line under a fan's RPM said
+  "duty 48%" (earlier "RPM · fan 48%"): the card is named "CPU fan",
+  the number is the RPM and the bar is how hard it runs, so the
+  caption was a third way of saying what the card already said.
+  No sub-line at all now; the missing-reading explanations stay,
+  trimmed ("no tachometer reading", "no model file for this laptop").
+- **The memory tile's duplicated percentage.** The sub-line said
+  "of 16.0 GiB · 38% in use" beside a bar showing 38%; it now says
+  only "of 16.0 GiB".
+
+### Changed
+- **"Cap" is now "limit", everywhere a person reads.** The Dashboard's
+  speed tile says "limit at 4.00 GHz", the Frequency page's row is
+  "limit at", the tray submenu is "CPU frequency limit", the CLI says
+  "limited at 5.10 GHz", the daemon says "Set CPU frequency limit to
+  3.50 GHz", and the docs follow. The protocol field stays `max_khz`
+  and the profile key stays `freq_khz` (renaming those would break every
+  saved profile for a word), only the words on screen moved.
+- The iGPU clock's source label lost its jargon: "Intel iGPU" (was
+  "Intel iGPU, actual"), "Intel iGPU (requested)" for the fallback.
+- The model banner says "supported model" instead of the stuttering
+  "embedded-controller control"; the turbo row says "ceiling is the
+  non-turbo ratio", one word shorter.
+- The CPU-load tile's dead state says "needs the daemon", not
+  "needs the daemon (two samples)": the reason belongs to the
+  changelog, not the tile.
+
+---
+
 ## 2026-11-28 (later) - the turbo-off readout, and a Dashboard sense pass
 
 ### Added

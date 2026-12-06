@@ -191,7 +191,7 @@ def print_status(st: dict, as_json: bool = False):
     cur = sysf.get("cpu_cur_khz")
     if cur:
         cap = freq.get("max_khz")
-        note = dim(f", capped at {core.khz_to_ghz(cap)} GHz") if cap else ""
+        note = dim(f", limited at {core.khz_to_ghz(cap)} GHz") if cap else ""
         if freq.get("turbo_disabled"):
             # A kernel-side turbo disable lowers cpuinfo_max_freq itself,
             # so the honest ceiling above reads like a cap this app set.
@@ -742,7 +742,7 @@ def _freq_show(args):
         print(json.dumps(facts, indent=2))
         return
     print(bold("CPU frequency (all cores)"))
-    print(f"  max       {core.khz_to_ghz(facts.get('max_khz'))} GHz"
+    print(f"  limit     {core.khz_to_ghz(facts.get('max_khz'))} GHz"
           + ("" if facts.get("max_khz") else dim("  (differs per core)")))
     if facts.get("max_khz") is None:
         uniq = sorted({v for v in facts.get("max_khz_list") or []})
@@ -753,8 +753,8 @@ def _freq_show(args):
     td = facts.get("turbo_disabled")
     if td is not None:
         if td:
-            print(yellow("  turbo boost     disabled (the hardware range "
-                         "above is the CPU's non-turbo ratio; typically a "
+            print(yellow("  turbo boost     disabled (the range above "
+                         "is the non-turbo ratio; typically a "
                          "tuned/powersave profile)"))
         else:
             print("  turbo boost     enabled")
@@ -771,7 +771,7 @@ def cmd_freq(args):
     try:
         number = float(args.max)
     except ValueError:
-        die(f"max frequency: {args.max!r} is not a number "
+        die(f"frequency limit: {args.max!r} is not a number "
             "(use GHz like 3.5, or kHz like 3500000)")
     khz = int(number * 1_000_000) if number < 100000 else int(number)
     facts = core.cpufreq_facts()
@@ -790,7 +790,7 @@ def cmd_freq(args):
     if args.json:
         print(json.dumps(out, indent=2, sort_keys=True))
         return
-    print(green("✓ ") + out.get("summary", "max frequency set"))
+    print(green("✓ ") + out.get("summary", "frequency limit set"))
     print(dim("  resets at reboot; per-core values clear individually"))
 
 
@@ -1067,7 +1067,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     m = sp("freq", help="CPU max frequency, all cores at once")
     m.add_argument("max", nargs="?", metavar="GHZ",
-                   help="cap every core at this max (3.5 or 3500000; "
+                   help="limit every core to this max (3.5 or 3500000; "
                         "omit to show)")
     m.set_defaults(fn=cmd_freq)
 

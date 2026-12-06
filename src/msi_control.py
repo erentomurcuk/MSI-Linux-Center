@@ -1291,7 +1291,7 @@ def clean_profile(data: dict, n_temps: int | None = None,
     # profile set.
     if data.get("freq_khz") is not None:
         out["freq_khz"] = check_int(data["freq_khz"], 100_000, 20_000_000,
-                                    "frequency cap")
+                                    "frequency limit")
     if data.get("undervolt") is not None:
         uv = data["undervolt"]
         if not isinstance(uv, dict):
@@ -1809,7 +1809,7 @@ def _turbo_disabled():
     is 1 when turbo is off, acpi-cpufreq's global `boost` is 0 when it
     is. Naming this state matters because a disabled turbo lowers
     cpuinfo_max_freq itself (to the CPU's max non-turbo ratio), so the
-    machine reads as "capped at 2.30 GHz" when no cap was ever set;
+    machine reads as "limited at 2.30 GHz" when no limit was ever set;
     tuned's powersave profile does exactly that, and the front-ends
     must say so rather than let their own honest number take the blame.
     """
@@ -1970,8 +1970,8 @@ def _gpu_clock_of(card_dir: str, device_dir: str, driver: str) -> tuple:
     a label and no number.
     """
     if driver == "i915":
-        for attr, what in (("gt_act_freq_mhz", "Intel iGPU, actual"),
-                          ("gt_cur_freq_mhz", "Intel iGPU, requested")):
+        for attr, what in (("gt_act_freq_mhz", "Intel iGPU"),
+                          ("gt_cur_freq_mhz", "Intel iGPU (requested)")):
             v = _read_int(os.path.join(card_dir, attr))
             if v is not None:
                 return v, what

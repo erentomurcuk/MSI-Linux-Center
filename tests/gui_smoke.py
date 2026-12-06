@@ -822,8 +822,8 @@ def check_frequency_page(win) -> None:
     and the settings gate that removes the page from the sidebar."""
     f = win.cpu
     # The FAKE payload says every core sits at 4.00 GHz.
-    assert f.rows["all cores at"].text().startswith("4.00"), \
-        f.rows["all cores at"].text()
+    assert f.rows["limit at"].text().startswith("4.00"), \
+        f.rows["limit at"].text()
     assert f.slider.value() * gui.FREQ_STEP_KHZ == 4_000_000
     assert not f.apply_btn.isEnabled(), "Apply must wait for a change"
     # The per-core running frequency: all-equal collapses to one number
@@ -997,12 +997,14 @@ def check_dashboard_facts(win) -> None:
     info = win.batt.info.text()
     assert "health ≈ 91% of design" in info, info
     assert "37 cycles" in info, info
-    # The fan cards show RPM as the number and duty as the bar; the label
-    # has to say so or the bar's meaning is a guess.  "duty", not "fan": the
-    # card is already named "CPU fan", so the old "RPM · fan 48%" said
-    # "fan" twice while the bar stayed unexplained.
-    assert "duty 48%" in win.dash.cpu_rpm.sub.text(), \
-        win.dash.cpu_rpm.sub.text()
+    # The fan cards show RPM as the number and duty as the bar, and no
+    # sub-line at all: the card is named "CPU fan", so a caption saying
+    # "duty 48%" (or worse, "RPM · fan 48%") was a third way of saying
+    # what the card already said.  The bar under a fan's RPM reads as
+    # how hard it runs.
+    assert win.dash.cpu_rpm.sub.text() == "", win.dash.cpu_rpm.sub.text()
+    assert not win.dash.cpu_rpm.sub.isVisible(), \
+        "an empty sub-line still takes space"
     assert win.dash.cpu_rpm.value.text() == "2,290", win.dash.cpu_rpm.value.text()
     # The fan cards wear the accent, not the temperature colour: a warm
     # chip must not paint a healthy fan amber, or four tiles shout on a
@@ -1010,23 +1012,22 @@ def check_dashboard_facts(win) -> None:
     assert f"color:{gui.THEME['accent']}" in \
         win.dash.cpu_rpm.value.styleSheet(), win.dash.cpu_rpm.value.styleSheet()
 
-    # The temperature cards carry the temperature, its bar and its band, and
-    # nothing else: the duty number belongs to the fan cards beside them, and
-    # printing it twice made a temperature card read as a fan card.  The
-    # sub-line is hidden as well as blank, so it does not reserve a row.
-    # The band chip is sentence case ("Warm", not "WARM"): on the quiet
-    # surfaces of this UI a chip is a small label, and the all-caps shout
-    # was the old badge look.  The card also carries, as a tooltip, where
-    # its one number comes from: the EC's own sensor, which is the reading
-    # the fan loop steers by, and which is why it can sit a few degrees
-    # under coretemp.
+    # The temperature cards carry the temperature, its bar and its colour,
+    # and nothing else: no band word (the colour says it, and "Cool" under
+    # a number that says 62 told nobody anything), no duty number (that
+    # belongs to the fan card beside this one), no sub-line.  The sub-line
+    # and the chip are hidden as well as blank, so neither reserves a row.
+    # The card still carries, as a tooltip, where its one number comes
+    # from: the EC's own sensor, which is the reading the fan loop steers
+    # by, and which is why it can sit a few degrees under coretemp.
     for card in (win.dash.cpu, win.dash.gpu):
         assert card.sub.text() == "", card.sub.text()
         assert not card.sub.isVisible(), "an empty sub-line still takes space"
+        assert not card.chip.isVisible(), "a band word chip crept back"
+        assert card.chip.text() == "", card.chip.text()
         # 62 °C and 55 °C are a working laptop, not a warning: the bands
         # start at 65 because that is where this firmware's own fan curve
-        # starts ramping.
-        assert card.chip.text() == "Cool", card.chip.text()
+        # starts ramping.  The colour carries the band now.
         assert f"color:{gui.COL_OK}" in card.value.styleSheet()
         assert "realtime_temperature" in card.toolTip(), card.toolTip()
 
@@ -1037,7 +1038,7 @@ def check_dashboard_facts(win) -> None:
     # so rather than show a bare "?" that reads as a bug.
     assert win.dash.cpu_hz.value.text() == "3.50 GHz", \
         win.dash.cpu_hz.value.text()
-    assert "cap 4.00 GHz" in win.dash.cpu_hz.sub.text(), \
+    assert "limit at 4.00 GHz" in win.dash.cpu_hz.sub.text(), \
         win.dash.cpu_hz.sub.text()
     assert win.dash.gpu_hz.value.text() == "1.25 GHz", \
         win.dash.gpu_hz.value.text()
@@ -1045,7 +1046,10 @@ def check_dashboard_facts(win) -> None:
         win.dash.gpu_hz.sub.text()
     assert win.dash.memory.value.text() == "6.0 GiB", \
         win.dash.memory.value.text()
-    assert "of 16.0 GiB" in win.dash.memory.sub.text(), \
+    # The sub-line names the total and nothing else: the number says the
+    # used amount, the bar says the fraction, and the old "· 38% in use"
+    # repeated the bar in words.
+    assert win.dash.memory.sub.text() == "of 16.0 GiB", \
         win.dash.memory.sub.text()
     assert win.dash.memory.bar.value() == 375, win.dash.memory.bar.value()
     # The load tile: busy% as the number and the bar, the kernel's own

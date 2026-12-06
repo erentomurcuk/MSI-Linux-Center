@@ -10,7 +10,7 @@ does on Windows, on Linux, without Dragon Center:
   pinned at 100%).
 * **Custom fan curves**: 6 temperature thresholds × 7 speed levels per fan,
   edited by dragging points on a graph.
-* **CPU frequency cap**: one slider caps every core's maximum frequency at
+* **CPU frequency limit**: one slider limits every core's maximum at
   once, with four quick slots for the caps you actually use, and a readout
   that names a kernel-side Turbo Boost disable instead of letting a lowered
   hardware ceiling read as a cap the app set.
@@ -307,7 +307,7 @@ flat white or flat black shield to match a light or a dark panel, or turn the
 reading off altogether. The tray also carries a menu with the everyday
 switches on it: show the window, jump straight to a performance mode, Cooler
 Boost, one of the three charge limits, and the Frequency page's four quick
-slots under a CPU frequency cap submenu (plus a Full speed action), all
+slots under a CPU frequency limit submenu (plus a Full speed action), all
 through the same validated
 daemon writes as the window, so a laptop that is doing fine never has to be
 opened to change one of them. The Performance section also carries the graphics
@@ -417,7 +417,7 @@ picked. The rule is uniform: **a profile that does not mention a charge limit
 does not touch one.**
 
 The same absent-means-untouched rule covers the two CPU-side keys a saved
-profile may carry. `save-current` also snapshots the all-core frequency cap
+profile may carry. `save-current` also snapshots the all-core frequency limit
 you have set and any nonzero voltage offsets you have applied, as
 `freq_khz` and `undervolt` (`{plane: millivolts}`, only the planes you named:
 a profile cannot zero an offset it did not mention). Applying a profile that
@@ -537,15 +537,15 @@ world-readable), so `msi-control status` still reports the mode with the
 daemon down. Only the EC register needs the daemon, and the offline view says
 so rather than guessing.
 
-### CPU frequency: one cap for every core
+### CPU frequency: one limit for every core
 
-`msi-control freq` caps the *maximum* frequency of every core at once by
+`msi-control freq` limits the *maximum* frequency of every core at once by
 writing one `scaling_max_freq` per cpufreq policy (the same thing four
 setfreq scripts on a desktop do, in one knob):
 
 ```bash
 msi-control freq          # show every core's cap + the hardware range
-msi-control freq 3.5      # cap all cores at 3.5 GHz (values reset at reboot)
+msi-control freq 3.5      # limit all cores to 3.5 GHz (values reset at reboot)
 ```
 
 The value is clamped to what the CPU reports (`cpuinfo_min_freq`…

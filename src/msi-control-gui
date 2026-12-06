@@ -1803,23 +1803,20 @@ class DashboardTab(QWidget):
         cpu, gpu = st.get("cpu", {}), st.get("gpu", {})
         for card, d in ((self.cpu, cpu), (self.gpu, gpu)):
             t = d.get("temp")
-            band = core.temp_band(t)
-            # The duty reading belongs to the CPU-fan / GPU-fan card beside
-            # this one, which shows it as the bar *and* names it.  Repeating
-            # "fan 48%" here printed one number twice and made a temperature
-            # card read as a fan card, so this one carries the temperature,
-            # its bar and its band chip and nothing else.
+            # The temperature, its bar and its colour, and nothing else:
+            # no band word (the colour says it), no duty number (that
+            # belongs to the fan card beside this one, which names it),
+            # no sub-line.  The colour is the reading's band, which is
+            # the one thing a glance cannot get from the number itself.
             card.show(f"{t}°C" if t is not None else "?",
                       (t / 100.0) if t is not None else None,
                       "",
-                      temp_color(t),
-                      chip=(band or "").capitalize(),
-                      chip_colour=temp_color(t))
+                      temp_color(t))
         # Where the temperature comes from, on the card that shows it: the
         # EC's own sensor, the same one the firmware's fan loop steers by,
         # so it can read a few degrees under coretemp's per-core sensors
         # (which see throttle-relevant heat, not the fan-control target).
-        # A tooltip because the card itself stays a number, a bar, a chip.
+        # A tooltip because the card itself stays a number, a bar, a colour.
         for card in (self.cpu, self.gpu):
             card.setToolTip(
                 "The firmware's own sensor (msi-ec realtime_temperature), "
@@ -1831,22 +1828,22 @@ class DashboardTab(QWidget):
             # `is not None`, not truthiness: a stopped fan reads 0 RPM and
             # that is a real answer, not a missing daemon.
             if rpm is None:
-                sub = ("RPM off: no model definition for this laptop"
+                sub = ("no model file for this laptop"
                        if not core.feature("rpm") else
-                       "no reading: daemon offline or this fan has no "
-                       "tachometer")
+                       "no tachometer reading")
                 card.show("?", None, sub, COL_DEAD)
             else:
-                # The bar is fan duty, the number is RPM.  Say so, and
-                # nothing else: the card is named "CPU fan", so the old
-                # "RPM · fan 48%" said "fan" twice while the bar's meaning
-                # stayed a guess.  The colour is the accent, not the
-                # temperature's: a warm chip must not paint a healthy fan
-                # amber, or four tiles shout on a machine doing nothing -
-                # the temperature cards beside these already carry the heat.
+                # The RPM is the number, the duty is the bar, and neither
+                # needs a caption: the card is named "CPU fan", a bar under
+                # a fan's RPM reads as how hard it runs, and a sub-line
+                # saying so was one more line of text to read past.  The
+                # colour is the accent, not the temperature's: a warm chip
+                # must not paint a healthy fan amber, or four tiles shout
+                # on a machine doing nothing - the temperature cards
+                # beside these already carry the heat.
                 card.show(f"{rpm:,}",
                           (pct / 100.0) if pct is not None else None,
-                          f"duty {pct}%" if pct is not None else "RPM",
+                          "",
                           THEME["accent"])
         self._refresh_sys(st)
 
@@ -1958,9 +1955,9 @@ class DashboardTab(QWidget):
                 f"{core.khz_to_ghz(cur)} GHz",
                 (cur / ceiling) if ceiling else None,
                 # The value already says the running speed; the sub-line's
-                # one job is the cap (short, so the tile stays narrow
+                # one job is the limit (short, so the tile stays narrow
                 # enough for the column minimums to equalise).
-                (f"cap {core.khz_to_ghz(cap)} GHz" if cap
+                (f"limit at {core.khz_to_ghz(cap)} GHz" if cap
                  else "running now"),
                 THEME["accent"])
         else:
@@ -1981,10 +1978,10 @@ class DashboardTab(QWidget):
                                THEME["accent"])
         elif loadavg is not None:
             self.cpu_load.show(
-                "?", None, f"1-min load {loadavg:.2f} · busy% needs the daemon",
+                "?", None, f"1-min load {loadavg:.2f} · needs the daemon",
                 COL_DEAD)
         else:
-            self.cpu_load.show("?", None, "needs the daemon (two samples)",
+            self.cpu_load.show("?", None, "needs the daemon",
                                COL_DEAD)
 
         # The proprietary NVIDIA driver publishes no clock in sysfs, so
@@ -2012,11 +2009,14 @@ class DashboardTab(QWidget):
         m = sysf.get("mem")
         if m and m.get("total_kib"):
             gib = 1_048_576.0        # a GiB in KiB, the unit meminfo speaks
+            # The number says the used amount and the bar says the
+            # fraction; the sub-line only names the total, because a
+            # "38% in use" beside a bar showing 38% said the same thing
+            # twice on one tile.
             self.memory.show(
                 f"{m['used_kib'] / gib:.1f} GiB",
                 (m.get("used_pct") or 0.0) / 100.0,
-                f"of {m['total_kib'] / gib:.1f} GiB · "
-                f"{m.get('used_pct', 0):.0f}% in use",
+                f"of {m['total_kib'] / gib:.1f} GiB",
                 THEME["accent"])
         else:
             self.memory.show("?", None, "no memory info", COL_DEAD)
@@ -2437,7 +2437,7 @@ class CpuFreqTab(QWidget):
 
         card = Card("Maximum frequency")
         self.rows = {}
-        for label in ("all cores at", "running now", "hardware range",
+        for label in ("limit at", "running now", "hardware range",
                       "turbo boost"):
             row, v = kv_row(label, card, selectable=True)
             card.box.addLayout(row)
@@ -2491,7 +2491,7 @@ class CpuFreqTab(QWidget):
             b = QPushButton(name)
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
-            b.setToolTip("Apply this stored cap to every core at once")
+            b.setToolTip("Apply this stored limit to every core at once")
             b.clicked.connect(lambda _=False, n=i: self._slot_pick(n))
             store = QPushButton("Store")
             store.setToolTip("Save the slider's current value here")
@@ -2636,7 +2636,7 @@ class CpuFreqTab(QWidget):
         online = bool(self.win.online)
         f = self._facts(st)
         if not f.get("present"):
-            self.rows["all cores at"].setText("unavailable")
+            self.rows["limit at"].setText("unavailable")
             self.rows["running now"].setText("-")
             self.rows["hardware range"].setText("-")
             self.rows["turbo boost"].setText("-")
@@ -2659,7 +2659,7 @@ class CpuFreqTab(QWidget):
                     self.slider.setValue(cur // FREQ_STEP_KHZ)
             self._applied = cur
             self._loaded = True
-        self.rows["all cores at"].setText(
+        self.rows["limit at"].setText(
             f"{core.khz_to_ghz(f.get('max_khz'))} GHz"
             if f.get("max_khz") else
             ("differs per core" if f.get("max_khz_list") else "?"))
@@ -2692,7 +2692,7 @@ class CpuFreqTab(QWidget):
             self.rows["turbo boost"].setStyleSheet("")
         elif td:
             self.rows["turbo boost"].setText(
-                "off (kernel): range above is the non-turbo ratio")
+                "off (kernel): ceiling is the non-turbo ratio")
             self.rows["turbo boost"].setStyleSheet(f"color:{COL_WARM};")
         else:
             self.rows["turbo boost"].setText("on")
@@ -3533,7 +3533,7 @@ class ProfilesTab(QWidget):
         b1.setProperty("primary", True)
         b1.setToolTip(
             "A profile stores modes, boost, both curves and, when set, "
-            "the frequency cap and voltage offsets.  Only \"battery\" "
+            "the frequency limit and voltage offsets.  Only \"battery\" "
             "touches the charge limit.")
         b1.clicked.connect(self._save)
         b2 = QPushButton("Delete selected")
@@ -3851,7 +3851,7 @@ class SettingsTab(QWidget):
             self, "Run the hardware self-test",
             "The self-test briefly switches every shift and fan mode, "
             "lights Cooler Boost, writes the charge threshold twice and "
-            "re-writes the fan curve, the frequency cap and the device "
+            "re-writes the fan curve, the frequency limit and the device "
             "attributes (webcam, keys) where they already are, verifying "
             "each by reading it back.  Everything it finds is "
             "restored.\n\nIt takes a few seconds.  Run it?",
@@ -4078,7 +4078,7 @@ class Header(QWidget):
         title.setFont(ui_font(TYPE_H2, bold=True))
         self.model = core.MODEL
         if self.model.supported:
-            sub_text = f"{self.model.name} · embedded-controller control"
+            sub_text = f"{self.model.name} · supported model"
         else:
             sub_text = "Unrecognised MSI laptop · read-only controls"
         sub = QLabel(sub_text)
@@ -4778,7 +4778,7 @@ class MainWindow(QMainWindow):
         # empty slot is hidden, and the round trip still goes through the
         # daemon's validated write.
         self._tray_freq = {}
-        freq_menu = menu.addMenu("CPU frequency cap")
+        freq_menu = menu.addMenu("CPU frequency limit")
         for i in range(1, 5):
             act = freq_menu.addAction(f"{i}")
             act.setCheckable(True)

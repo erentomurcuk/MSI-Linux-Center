@@ -345,10 +345,10 @@ class TestValidation(unittest.TestCase):
 
     def test_frequency_khz_clamped_to_the_cpu(self):
         self.assertEqual(core.check_freq_khz(3500000, 800000, 5100000,
-                                             "max frequency"), 3500000)
+                                             "frequency limit"), 3500000)
         for bad in (799999, 5100001, "3500", None, True, 3.5):
             with self.assertRaises(ValidationError):
-                core.check_freq_khz(bad, 800000, 5100000, "max frequency")
+                core.check_freq_khz(bad, 800000, 5100000, "frequency limit")
 
     def test_ghz_formatting_is_display_only(self):
         self.assertEqual(core.khz_to_ghz(3500000), "3.50")
@@ -911,9 +911,10 @@ class TestProfiles(DaemonTest):
                                 "cpufreq", pol, "scaling_max_freq")
             with open(path, encoding="utf-8") as fh:
                 self.assertEqual(int(fh.read()), 3500000)
-        self.assertTrue([c for c in out["changes"] if "max frequency" in c],
-                        out["changes"])
-        self.assertIn("Set CPU max frequency to 3.50 GHz", out["activities"])
+        self.assertTrue([c for c in out["changes"]
+                         if "frequency limit" in c], out["changes"])
+        self.assertIn("Set CPU frequency limit to 3.50 GHz",
+                      out["activities"])
 
     def test_a_profile_without_a_cap_leaves_the_core_speed_alone(self):
         # Absent means untouched, the same rule as charge_end.
@@ -924,7 +925,7 @@ class TestProfiles(DaemonTest):
         with open(path, encoding="utf-8") as fh:
             self.assertEqual(int(fh.read()), 3500000)
         self.assertFalse([c for c in (out["changes"] or [])
-                          if "max frequency" in c], out["changes"])
+                          if "frequency limit" in c], out["changes"])
 
     def fake_mailbox(self) -> FakeMsr:
         """Give the fixture an OC mailbox, the way TestUndervolt does."""
@@ -1062,7 +1063,7 @@ class TestCli(DaemonTest):
             os.environ.pop("MSI_NO_NVML", None)
         self.assertIn("running at", proc.stdout)
         self.assertIn("4.00 GHz", proc.stdout)       # the fixture's cur freq
-        self.assertIn("capped at 5.10 GHz", proc.stdout)
+        self.assertIn("limited at 5.10 GHz", proc.stdout)
         self.assertIn("1.0 of 4.0 GiB in use", proc.stdout)
         self.assertIn("25%", proc.stdout)
         self.assertNotIn("MHz", proc.stdout)   # no GPU clock in the fixture
@@ -2175,7 +2176,7 @@ class TestFrequency(DaemonTest):
     def test_out_of_range_is_refused_and_changes_nothing(self):
         with self.assertRaises(core.ProtocolError) as ctx:
             self.call({"cmd": "freq", "action": "set", "max_khz": 6000000})
-        self.assertIn("max frequency", str(ctx.exception))
+        self.assertIn("frequency limit", str(ctx.exception))
         for pol in ("policy0", "policy1"):
             self.assertEqual(self.policy_attr(pol, "scaling_max_freq"),
                              5100000)
@@ -2367,13 +2368,13 @@ class TestSystemFacts(unittest.TestCase):
                    card_files={"gt_act_freq_mhz": "1350\n",
                                "gt_cur_freq_mhz": "1300\n"})
         self.assertEqual(core.gpu_clock(),
-                         {"mhz": 1350, "source": "Intel iGPU, actual"})
+                         {"mhz": 1350, "source": "Intel iGPU"})
 
     def test_an_igpu_without_the_actual_clock_reads_the_requested_one(self):
         self._card(self.root, "card0", "i915",
                    card_files={"gt_cur_freq_mhz": "300\n"})
         self.assertEqual(core.gpu_clock(),
-                         {"mhz": 300, "source": "Intel iGPU, requested"})
+                         {"mhz": 300, "source": "Intel iGPU (requested)"})
 
     def test_a_discrete_clock_wins_over_the_igpu(self):
         self._card(self.root, "card0", "i915",

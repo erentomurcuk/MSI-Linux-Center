@@ -232,7 +232,7 @@ A machine that matches no model loads the built-in `unknown` model, which
 enables everything the `msi-ec` driver exposes by itself:
 
 * **works**: temperatures, fan duty, shift modes, fan modes, Cooler Boost, the
-  charge limit, and the all-core CPU frequency cap (plain cpufreq sysfs, no
+  charge limit, and the all-core CPU frequency limit (plain cpufreq sysfs, no
   model registers needed);
 * **refused**: fan curves, RPM, the graphics switch and the overdrive toggle;
   these need registers only a model file can supply, and the program refuses

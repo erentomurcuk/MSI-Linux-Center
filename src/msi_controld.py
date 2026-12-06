@@ -783,7 +783,7 @@ class CpuFreq:
             raise BackendError("cpufreq is unavailable on this machine")
         hi = self._bound(facts, "cpuinfo_max_khz")
         lo = self._bound(facts, "cpuinfo_min_khz")
-        wanted = core.check_freq_khz(khz, lo, hi, "max frequency")
+        wanted = core.check_freq_khz(khz, lo, hi, "frequency limit")
         pols = core.cpufreq_policies()
         with self.lock:
             stops = []
@@ -797,8 +797,8 @@ class CpuFreq:
             now = core.cpufreq_facts()
         return {"max_khz": wanted, "policies": len(pols),
                 "max_khz_applied": now.get("max_khz"),
-                "summary": (f"max frequency {core.khz_to_ghz(wanted)} GHz "
-                            f"on {len(pols)} cores")}
+                "summary": (f"frequency limit {core.khz_to_ghz(wanted)} "
+                            f"GHz on {len(pols)} cores")}
 
 
 # --------------------------------------------------------------------------
@@ -1408,12 +1408,12 @@ class Service:
                 after_hz = core.cpufreq_facts().get("max_khz")
                 if before_hz != after_hz:
                     curve_notes.append(
-                        f"max frequency {core.khz_to_ghz(before_hz)} -> "
-                        f"{core.khz_to_ghz(after_hz)} GHz")
-                    curve_acts.append(f"Set CPU max frequency to "
+                        f"frequency limit {core.khz_to_ghz(before_hz)} "
+                        f"-> {core.khz_to_ghz(after_hz)} GHz")
+                    curve_acts.append(f"Set CPU frequency limit to "
                                        f"{core.khz_to_ghz(after_hz)} GHz")
             except (BackendError, ValidationError) as e:
-                warnings.append(f"frequency cap skipped: {e}")
+                warnings.append(f"frequency limit skipped: {e}")
         if prof.get("undervolt") is not None:
             if not self.cfg.get("AllowUndervolt"):
                 warnings.append("voltage offsets skipped: undervolting is "
@@ -1698,7 +1698,7 @@ class Service:
             try:
                 self.freq.set_all_max(freq["max_khz"])
                 check("cpu frequency", "cpufreq write-back", True,
-                      f"every core re-capped at "
+                      f"limit re-applied to every core at "
                       f"{core.khz_to_ghz(freq['max_khz'])} GHz")
             except (BackendError, ValidationError) as e:
                 check("cpu frequency", "cpufreq write-back", False, str(e))
@@ -1873,7 +1873,7 @@ class Service:
             if action == "set":
                 # Not folded into the re-apply snapshot deliberately: the
                 # kernel resets scaling_max_freq at boot anyway, and a
-                # frequency cap is a live decision (plugged in vs battery),
+                # frequency limit is a live decision (plugged in vs battery),
                 # not a machine state like the shift mode is.
                 return self.freq.set_all_max(cmd.get("max_khz"))
             raise ValidationError(f"unknown freq action {action!r}")

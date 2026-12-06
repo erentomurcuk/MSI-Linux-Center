@@ -10,7 +10,7 @@ re-deriving it. Companion to [`TODO.md`](TODO.md).
 A Linux control centre for **MSI laptops**, replacing MSI Dragon Center:
 battery charge thresholds, fan speeds / modes / curves, performance (shift)
 modes, Cooler Boost, live monitoring, the graphics MUX switch, an all-core
-CPU frequency cap, Intel voltage offsets (undervolting), and panel overdrive.
+CPU frequency limit, Intel voltage offsets (undervolting), and panel overdrive.
 It was written for one machine and then
 generalised, so the laptop-specific facts live in a **model registry**
 (`models/<id>/model.json`) rather than in the code; see §2a.
@@ -470,9 +470,9 @@ Status   transient actions (left) · daemon + firmware (right, permanent)
 
 | Section | Contents |
 |---|---|
-| Dashboard | 9 stat tiles, one height and equal columns at any window size: CPU/GPU temp (the EC's own sensor, banded cool/warm/hot/critical at 65/80/90), CPU/GPU fan (RPM number, duty bar, both in the accent: a fan is not a temperature), CPU speed (running, against the ceiling), CPU load (busy% with the 1-min load average), GPU speed in GHz (with its source named), memory (used of total) + Battery + Right now + System |
+| Dashboard | 9 stat tiles, one height and equal columns at any window size: CPU/GPU temp (the EC's own sensor; colour carries the 65/80/90 band, no word chip), CPU/GPU fan (RPM number, duty bar, no caption, accent: a fan is not a temperature), CPU speed ("limit at" beside the running speed), CPU load (busy% with the 1-min load average), GPU speed in GHz (with its source named), memory (used of total) + Battery + Right now + System |
 | Performance | shift mode buttons + Cooler Boost + **Graphics mode (MUX)** + panel overdrive (model-gated) + **Devices & keys**: webcam, fn/win key swap, super battery, one button per choice, dead with the reason when the firmware does not expose one |
-| Frequency | all-core max-frequency slider + four quick slots (a slot click applies immediately) + the per-core "running now" readout (one number when every core agrees, the honest list when they do not) + a "turbo boost" row that names a kernel-side disable instead of letting the lowered ceiling read as the app's cap; values reset at reboot |
+| Frequency | all-core max-frequency slider + four quick slots (a slot click applies immediately) + the per-core "running now" readout (one number when every core agrees, the honest list when they do not) + a "turbo boost" row that names a kernel-side disable instead of letting the lowered ceiling read as the app's limit; values reset at reboot |
 | Undervolting | five plane offsets + Apply/Reset + the permanent BIOS-unlock notice + the app-startup set |
 | Fans | fan mode + draggable CPU/GPU curve canvases with factory ghost |
 | Battery | charge-limit slider + 60/80/100 presets + Apply/Revert |
@@ -617,7 +617,7 @@ stylesheet can interpolate.
   tinted shield would still look like a menu that worked. Beside the icon
   sits a menu with the everyday switches: show the window, the four
   performance modes as radio actions, Cooler Boost, the 60/80/100 charge
-  limits, and a CPU frequency cap submenu holding the Frequency page's
+  limits, and a CPU frequency limit submenu holding the Frequency page's
   four quick slots (read from the page's own QSettings keys, so the tray
   can never disagree with the page about what slot 1 holds, re-labelled on
   every poll, empty slots hidden) plus a "Full speed" action that re-posts
@@ -705,7 +705,7 @@ both had a live-write bug:
   enabled only when valid **and** dirty **and** online.
 
 The Frequency slider follows the same pending pattern (a slow drag must not
-re-cap the cores on every step); its four quick slots are `QSettings`
+re-limit the cores on every step); its four quick slots are `QSettings`
 (`freq/slot1..4`), storing the cap *number* only, so they survive restarts
 without ever becoming a daemon-side persisted state. Dragging stays pending,
 but clicking a stored slot skips the queue and applies at once: a stored

@@ -16,7 +16,7 @@ workflow. If you are here *because your laptop is not fully supported*, jump to
 
 A Linux control centre for **MSI laptops**: battery charge thresholds,
 performance (shift) modes, fan modes and Cooler Boost, custom fan curves, named
-profiles, a graphics-mode (MUX) switch, an all-core CPU frequency cap, Intel
+profiles, a graphics-mode (MUX) switch, an all-core CPU frequency limit, Intel
 undervolting, panel overdrive, and live temperature / fan-RPM
 monitoring: the things MSI's Dragon Center does on Windows, on Linux, without
 Dragon Center.
@@ -411,9 +411,10 @@ has happened here.
   where a dash would go, reach for a comma, a colon, parentheses or a separate
   sentence instead. The tree was written that way on 2026-10-18, and
   `third_party/msi-ec/` is upstream's text, left alone.
-* **Each card carries its own reading, once.** The fan duty lives on the
-  CPU-fan / GPU-fan cards, which name it; the temperature cards carry the
-  temperature, its bar and its band chip and nothing else. The tray's three ink
+* **Each card carries its own reading, once, in as few words as it can.** The
+  fan duty lives on the CPU-fan / GPU-fan cards as the bar, with no caption;
+  the temperature cards carry the temperature, its bar and its band colour and
+  nothing else, no band word, no sub-line. The tray's three ink
   modes are pinned by `check_tray_icon`, because a settings entry that quietly
   did nothing still looks like one that worked.
 * **Comments explain *why*.** The reason a constant was chosen, the bug a guard
