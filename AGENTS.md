@@ -81,7 +81,7 @@ src/msi-control         CLI (subcommands: status, detect, monitor, mode, fan,
                         boost, battery, curve, profile, graphics, freq,
                         undervolt, overdrive, webcam, super-battery, fn-key,
                         win-key, reapply, selftest, raw, wait)
-src/msi-control-gui     PySide6 GUI, eight sections
+src/msi-control-gui     PySide6 GUI, six sections
 models/<id>/model.json  one laptop model: THE file you add for a new laptop
 models/README.md        the model-file format, field by field
 models/<id>/README.md   optional: notes on how that model's registers were found
@@ -218,8 +218,9 @@ Matching nothing is a **working state, not a broken one**. The *unsupported*
 model still does everything the driver exposes by itself (temperatures, shift
 and fan modes, Cooler Boost, the charge limit) and **refuses** what needs
 model-specific registers: fan curves, RPM and the graphics switch. It never
-guesses at a register. The GUI shows an amber banner, the Fan tab goes
-read-only with a notice, and the Settings tab points at `msi-control detect`.
+guesses at a register. The GUI shows an amber banner, the curve editor on
+the Performance page goes read-only with a notice, and the Settings page
+points at `msi-control detect`.
 
 ---
 
@@ -412,11 +413,19 @@ has happened here.
   sentence instead. The tree was written that way on 2026-10-18, and
   `third_party/msi-ec/` is upstream's text, left alone.
 * **Each card carries its own reading, once, in as few words as it can.** The
-  fan duty lives on the CPU-fan / GPU-fan cards as the bar, with no caption;
-  the temperature cards carry the temperature, its bar and its band colour and
+  CPU-fan / GPU-fan cards carry the RPM and its trend line and no duty bar
+  (the duty is the firmware's target, not a speed, and under the RPM it read as
+  a second gauge of the same fact); the temperature cards carry the
+  temperature, its bar and its band colour and
   nothing else, no band word, no sub-line. The tray's three ink
   modes are pinned by `check_tray_icon`, because a settings entry that quietly
   did nothing still looks like one that worked.
+* **The window fits at half a laptop panel.** 960 px wide, sidebar open: no
+  page may need a horizontal scrollbar and no widget may cross its viewport's
+  right edge, pinned by `check_half_width`. Two-card rows that cannot both fit
+  at a given width are `PairLayout`s, which stack by the children's own
+  minimums rather than by a magic number, so a page never grows the one
+  navigation nobody thinks to look for.
 * **Comments explain *why*.** The reason a constant was chosen, the bug a guard
   prevents, the measurement behind a value. `# increment i` is noise; "speeds[0]
   owns no point" saves the next reader an hour.

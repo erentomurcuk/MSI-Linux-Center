@@ -6,21 +6,28 @@ privileged and never touches sysfs directly.  All daemon traffic runs on one
 worker thread so a slow EC transfer can never freeze the UI.
 
 Sections (sidebar):
-  Dashboard    live temps / fan speeds / RPM / battery
-  Performance  shift mode (eco/comfort/sport/turbo) + cooler boost + MUX
-               + panel overdrive (when the model file proves the register)
-  Frequency    all-core CPU max frequency, with four save slots
-  Undervolt    Intel voltage offsets (OC mailbox; BIOS unlock required;
-               volatile by design, re-applied at app start when saved)
-  Fans         fan mode + draggable CPU/GPU fan curves (with factory ghost)
-  Battery      charge limit (the "stop charging at N%" setting)
+  Dashboard    live temps / fan RPM / battery / load, plus a
+               summary card whose rows jump to the page that owns each
+               setting
+  Performance  shift mode + cooler boost + fan mode + the two editable
+               fan curves (side by side on a wide window, stacked once
+               half a panel cannot fit both), plus the CPU frequency
+               limit and undervolting
+               as advanced cards (either can be hidden from Settings)
+  Power        the charge limit, super battery, and the battery's health
+  Devices      the graphics (MUX) switch, panel overdrive, the camera and
+               the Fn/Win key sides
   Profiles     built-in + saved setting bundles
-  Settings     daemon state, re-apply, factory capture, sections, raw console
+  Settings     the app's own preferences, then a Diagnostics area with
+               the daemon state, self-test, config dump and raw console
 
-Frequency and Undervolt are per-user pages (they tune the CPU, not the MSI
-EC), so they can be hidden from the Settings tab and everything they need -
-slots, the startup undervolt set, visibility - is personal state in
-QSettings, never the daemon's config.
+The sections follow what a person decides, not which kernel interface a
+knob talks to: everything "make it fast or quiet" is Performance, whether
+it reaches the EC (shift, fan curves), cpufreq (the frequency limit) or
+the OC mailbox (undervolting). Frequency and Undervolt are per-user cards
+(they tune the CPU, not the MSI EC), so they can be hidden from Settings
+and everything they need - slots, the startup undervolt set, visibility -
+is personal state in QSettings, never the daemon's config.
 
 Design rules (same ones the daemon enforces; the GUI is just a client):
   * every value is validated by msi_control before it is sent;
@@ -91,8 +98,9 @@ def _add_lib_path() -> str:
 
 _add_lib_path()
 
-from PySide6.QtCore import (QObject, QPointF, QRectF, QSettings, QSize, Qt,
-                            QTimer, Signal)
+from PySide6.QtCore import (QEasingCurve, QObject, QPointF, QRect, QRectF,
+                            QSettings, QSize, Qt, QTimer, QVariantAnimation,
+                            Signal)
 # QLocalServer/QLocalSocket live in Qt Network, not Core, since Qt 5.
 from PySide6.QtNetwork import QLocalServer, QLocalSocket          # noqa: E402
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon,
@@ -100,9 +108,9 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon,
                            QPainterPath, QPalette, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMainWindow,
-                               QMenu, QMessageBox, QPlainTextEdit,
-                               QProgressBar, QPushButton, QScrollArea,
+                               QListWidget, QListWidgetItem, QLayout,
+                               QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+                               QPushButton, QScrollArea,
                                QSlider, QSpinBox, QStackedWidget, QStatusBar,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
@@ -138,6 +146,23 @@ def temp_color(temp):
     return BAND_COLOURS.get(core.temp_band(temp), COL_DEAD)
 
 
+# The Meter's temperature scale: a bar is position-within-a-range, not the
+# number itself, and a 0..100 °C axis puts a 45 °C idle and an 80 °C load
+# both mid-track, where the bar barely moves and idle looks like load.
+# 30..90 °C is the range the firmware's own fan curve steers through on
+# every machine this project has measured, so the bar visibly travels it.
+TEMP_METER_MIN = 30
+TEMP_METER_MAX = 90
+
+
+def temp_frac(temp) -> float | None:
+    """A temperature as a Meter fraction on the scale above."""
+    if temp is None:
+        return None
+    span = TEMP_METER_MAX - TEMP_METER_MIN
+    return max(0.0, min(1.0, (temp - TEMP_METER_MIN) / span))
+
+
 # --------------------------------------------------------------------------
 # Design tokens: shape, spacing and type, in one scale so they cannot drift.
 # --------------------------------------------------------------------------
@@ -165,7 +190,9 @@ H_CTRL = 22           # → a 36 px rendered control
 H_SPIN = 19           # → also 36 px: a spin box adds 3 px of its own
 H_SLIDER = 28         # the charge slider's touch target (a slider, not a
                       # button; the handle needs room the text does not)
-H_BAR = 6             # the stat tiles' progress bar
+H_BAR = 6             # the Meter track under a stat tile's number
+H_SPARK = 24          # the Sparkline strip under a tile's meter: the last
+                      # three minutes of the reading as one quiet trend line
 W_TILE_MIN = 140      # a Dashboard column's minimum: below every card's
                       # natural minimum once the sub-lines were shortened,
                       # so it only ever raises the narrow columns to match
@@ -446,23 +473,36 @@ QPushButton:focus { border-color: %(accent)s; }
 QPushButton:disabled { color: %(muted)s; background: %(surface2)s;
                        border-color: %(border)s; }
 
-/* The one deliberately oversized control: cooler boost is the tab's single
+/* The one deliberately oversized control: cooler boost is the page's single
    big switch, and the only thing here that is not a row control. */
 QPushButton[hero="true"] {
     padding: %(pad_hero_v)s 16px;
     background: %(surface2)s; border: 1px solid %(border_strong)s;
 }
 
-/* A mode button (shift / fan / graphics): the checked one is *filled* with
-   the accent, so the current mode is unmistakable from across the room. */
-QPushButton[choice="true"]:checked {
-    background: %(accent)s; border-color: %(accent)s; color: %(on_accent)s;
-    font-weight: bold;
+/* A segmented control's segments: the checked one wears the accent as a
+   tint and an edge rather than a fill. A filled accent made every mode row
+   on a page shout at once and left nothing loud for the data colours; the
+   tint is still unmistakable at a glance and lets the temperature bands
+   stay the most saturated things on screen. */
+QPushButton[seg="true"] {
+    background: %(surface2)s; border: 1px solid %(border)s;
+    border-radius: %(r_ctrl)s; padding: %(pad_ctrl_v)s 12px; color: %(text)s;
 }
-QPushButton[choice="true"]:checked:hover { background: %(accent_hover)s;
-    border-color: %(accent_hover)s; }
-QPushButton[choice="true"]:checked:pressed { background: %(accent_hover)s;
-    border-color: %(on_accent)s; }
+QPushButton[seg="true"]:hover { background: %(surface3)s;
+                               border-color: %(muted)s; }
+QPushButton[seg="true"]:checked { background: %(accent_soft)s;
+    border-color: %(accent)s; color: %(accent_ink)s; font-weight: 600; }
+QPushButton[seg="true"]:checked:hover { border-color: %(accent_hover)s; }
+QPushButton[seg="true"]:disabled { color: %(muted)s;
+                                   border-color: %(border)s; }
+/* A quiet in-card link (the Dashboard's "Right now" rows): navigation, not
+   an action, so it is text height rather than the control rung. */
+QPushButton[link="true"] {
+    background: transparent; border: none; border-radius: %(r_pill)s;
+    padding: 2px 6px; min-height: 0; text-align: left; color: %(text_dim)s;
+}
+QPushButton[link="true"]:hover { background: %(surface3)s; color: %(text)s; }
 QPushButton[primary="true"] { background: %(accent)s; border-color: %(accent)s;
                               color: %(on_accent)s; font-weight: bold; }
 QPushButton[primary="true"]:hover { background: %(accent_hover)s;
@@ -501,16 +541,16 @@ QPushButton[ghost="true"]:pressed { background: %(border)s; }
 }
 
 /* --------------------------------------------------------------- readouts */
-QProgressBar { background: %(bar_bg)s; border: none;
-               border-radius: %(r_bar)s; }
-QProgressBar::chunk { background: %(accent)s; border-radius: %(r_bar)s; }
+/* The readouts themselves are painted widgets now (Meter, Sparkline), so
+   the stylesheet has no progress-bar rules left to keep honest: a bar's
+   no-data state, its scale and its ceiling tick are all code. */
 
 /* The slider is the one control a finger drags rather than clicks, so it
    gets an iOS-shaped appearance: a thin groove, the filled part in the
    accent, and a white round handle that grows the accent ring on hover. */
 QSlider::groove:horizontal { height: 6px; background: %(bar_bg)s;
-                             border-radius: 3px; }
-QSlider::sub-page:horizontal { background: %(accent)s; border-radius: 3px; }
+                             border-radius: %(r_bar)s; }
+QSlider::sub-page:horizontal { background: %(accent)s; border-radius: %(r_bar)s; }
 QSlider::handle:horizontal { width: 20px; height: 20px; margin: -8px 0;
     border-radius: 10px; background: %(surface)s; border: 2px solid %(accent)s;
 }
@@ -730,6 +770,12 @@ def glyph_pixmap(name: str, size: int = 20, color: str = "#ffffff") -> QPixmap:
         path.closeSubpath()
         p.setBrush(c)
         p.drawPath(path)
+    elif name == "devices":                        # a screen on a stand
+        p.drawRoundedRect(R(0.04, 0.1, 0.92, 0.6), 0.1 * w, 0.1 * w)
+        p.drawLine(QPointF(pad + 0.5 * w, pad + 0.7 * w),
+                   QPointF(pad + 0.5 * w, pad + 0.82 * w))
+        p.drawLine(QPointF(pad + 0.28 * w, pad + 0.82 * w),
+                   QPointF(pad + 0.72 * w, pad + 0.82 * w))
     elif name == "warn":
         path = QPainterPath()
         path.moveTo(pad + 0.5 * w, pad)
@@ -1032,13 +1078,14 @@ def notice_style(colour: str, background: str | None = None) -> str:
     return f"color:{colour};"
 
 
-def mark_checked(btn: "QPushButton") -> None:
-    """Flag a checkable button as a choice, so the theme can make its
-    selected state unmistakable (filled accent + bold label).  Breeze's
-    default checked button is only a few percent off the unchecked one -
-    genuinely easy to miss at a laptop-screen angle, which is the only angle
-    these buttons are ever seen from."""
-    btn.setProperty("choice", True)
+def mark_seg(btn: "QPushButton") -> None:
+    """Flag a checkable button as one segment of a mode picker.
+
+    The [seg] stylesheet rule does the look; this helper exists so the
+    property name is written in one place. Breeze's default checked button
+    is only a few percent off the unchecked one - genuinely easy to miss
+    at a laptop-screen angle, which is the only angle these are seen from."""
+    btn.setProperty("seg", True)
 
 
 # Short names for the graphics mode.  core.MUX_LABELS spells out the full
@@ -1296,21 +1343,6 @@ def kv_row(label: str, parent=None, value: str = "?",
     return row, v
 
 
-def stat_row(label: str, value: str, parent=None) -> tuple:
-    """A label / big-number / unit row for a page headline (e.g. Battery)."""
-    row = QHBoxLayout()
-    row.setSpacing(SPACE)
-    k = QLabel(label)
-    k.setFont(ui_font(TYPE_BODY))
-    k.setStyleSheet(f"color:{muted_color(k)}")
-    v = QLabel(value)
-    v.setFont(ui_font(TYPE_H1, bold=True))
-    row.addWidget(k, 0, Qt.AlignBottom)
-    row.addWidget(v, 0, Qt.AlignBottom)
-    row.addStretch(1)
-    return row, v
-
-
 def field_label(text: str) -> QLabel:
     """The caption above a form field, defined in exactly one place, so the
     profile form and the raw console cannot label their fields differently."""
@@ -1320,9 +1352,313 @@ def field_label(text: str) -> QLabel:
     return lab
 
 
+class Meter(QWidget):
+    """One honest bar under a stat tile's number.
+
+    A QProgressBar cannot say "no reading": its empty state and its zero
+    state are the same picture, so a missing fan duty painted as 0% and
+    the GPU tile (which has no ceiling to fill against) showed a dead
+    track on every poll. The Meter has three states instead: a fraction
+    (drawn), a real zero (an empty track, because zero is an answer), and
+    no data (hidden; the tile's sub-line says why). The fill eases toward
+    the newest fraction over ~240 ms so the 1.5 s poll still reads as
+    movement, and a tick can mark a ceiling the user chose (the charge
+    limit, the frequency cap): the notch is what makes a bar that sits
+    still at 80% read as intentional rather than stuck.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(H_BAR)
+        self._frac: float | None = None       # what is drawn right now
+        self._target: float | None = None     # the newest fraction
+        self._colour = THEME["accent"]
+        self._tick: float | None = None
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(240)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+
+    def _on_anim(self, v):
+        self._frac = float(v)
+        self.update()
+
+    def set_data(self, frac: float | None, colour: str,
+                 tick: float | None = None) -> None:
+        self._colour = colour
+        self._tick = tick
+        self._target = None if frac is None else max(0.0, min(1.0, frac))
+        if frac is None:
+            # No data is not zero: hide rather than paint an empty track
+            # that reads as 0%. The tile's sub-line carries the reason.
+            self._anim.stop()
+            self._frac = None
+            self.setVisible(False)
+            return
+        self.setVisible(True)
+        if self._frac is None:
+            self._frac = self._target
+            self.update()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(float(self._frac))
+        self._anim.setEndValue(float(self._target))
+        self._anim.start()
+
+    def frac(self) -> float | None:
+        """The newest fraction; the drawn fill eases toward it."""
+        return self._target
+
+    def tick(self) -> float | None:
+        return self._tick
+
+    def paintEvent(self, ev):
+        if self._frac is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        h = float(self.height())
+        w = float(self.width())
+        rad = h / 2.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(tcol("bar_bg"))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0),
+                          rad - 0.5, rad - 0.5)
+        if self._frac > 0.0:
+            # The fill's width floor is its own height, so a 1% fill paints
+            # a small pill rather than the sliver a full-radius chunk on a
+            # few pixels of width used to leave behind.
+            fw = max(h - 2.0, (w - 2.0) * self._frac)
+            p.setBrush(QColor(self._colour))
+            p.drawRoundedRect(QRectF(1.0, 1.0, fw, h - 2.0),
+                              (h - 2.0) / 2.0, (h - 2.0) / 2.0)
+        if self._tick is not None:
+            x = 1.0 + (w - 2.0) * max(0.0, min(1.0, self._tick))
+            p.setPen(QPen(tcol("border_strong"), 2.0, Qt.SolidLine,
+                          Qt.FlatCap))
+            p.drawLine(QPointF(x, 0.0), QPointF(x, h))
+        p.end()
+
+
+class Sparkline(QWidget):
+    """The last few minutes of one reading, as a single quiet line.
+
+    Auto-scaled to what it has actually seen, because a sparkline shows
+    shape rather than magnitude: the GPU clock, whose meter has no
+    ceiling to fill against, still shows its climbs and drops here.
+    `None` samples are gaps, not zeros, because a missing reading is not
+    a reading of zero.  Three minutes at the 1.5 s poll is long enough to
+    show a burst and short enough that the line is still about now.
+    """
+
+    CAP = 120                      # 1.5 s poll -> three minutes of trend
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(H_SPARK)
+        self._samples: list = []
+        self._colour = THEME["accent"]
+
+    def set_colour(self, colour: str) -> None:
+        self._colour = colour
+
+    def push(self, value) -> None:
+        if value is not None:
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = None
+        self._samples.append(value)
+        del self._samples[:-self.CAP]
+        self.setVisible(any(v is not None for v in self._samples))
+        self.update()
+
+    def paintEvent(self, ev):
+        vals = [v for v in self._samples if v is not None]
+        if not vals:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w = float(max(1, self.width() - 1))
+        h = float(max(1, self.height() - 1))
+        lo, hi = min(vals), max(vals)
+        span = (hi - lo) or 1.0      # a flat run draws its own mid line
+        col = QColor(self._colour)
+        col.setAlpha(180)
+        pen = QPen(col, 1.4)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        prev = None
+        for i, v in enumerate(self._samples):
+            x = w * i / float(self.CAP - 1)
+            if v is None:
+                prev = None
+                continue
+            y = h - (v - lo) / span * h
+            if prev is not None:
+                p.drawLine(QPointF(prev[0], prev[1]), QPointF(x, y))
+            prev = (x, y)
+        p.end()
+
+
+def subhead(text: str) -> QLabel:
+    """A quiet label between cards: Settings' Diagnostics group, so the
+    page can separate the app's own preferences from its expert tools
+    without a second page or a banner."""
+    lab = QLabel(text.upper())
+    lab.setFont(ui_font(TYPE_CAPTION, bold=True, caps=True))
+    lab.setStyleSheet(f"color:{muted_color(lab)}")
+    return lab
+
+
+class Notice(QLabel):
+    """"Why this control is dead", as one component instead of one styled
+    label per card.
+
+    `set_note(text, sev)` with sev in info | warn | hot | crit: muted text
+    for a state worth knowing, the amber strip for "look but nothing is
+    wrong", the orange strip for "this needs your attention soon" (a
+    pending reboot), the red strip for a refusal.  An empty text hides
+    it.  The look comes from the severity rather than from each caller's
+    choice of hex, which is how the fan-curve and MUX warnings ended up
+    with different padding and the same meaning.
+    """
+
+    def __init__(self, text: str = "", sev: str = "info", parent=None):
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+        self.setFont(ui_font(TYPE_BODY))
+        self.set_note(text, sev)
+
+    def set_note(self, text: str, sev: str = "info") -> None:
+        if not text:
+            self.setText("")
+            self.setStyleSheet("")
+            self.setVisible(False)
+            return
+        if sev == "info":
+            self.setStyleSheet(notice_style(muted_color(self)))
+        else:
+            col = {"warn": COL_WARM, "hot": COL_HOT,
+                   "crit": COL_CRIT}.get(sev, COL_WARM)
+            self.setStyleSheet(notice_style(col, col))
+        self.setText(text)
+        self.setVisible(True)
+
+
+class SegmentedControl(QWidget):
+    """One mode picker: shift modes, fan modes, tray inks, accent presets.
+
+    The seven inline button rows this replaces each drifted - different
+    paddings, different checked wording, a different way of saying "this
+    firmware does not offer that mode" - which is a good share of why the
+    app read as assembled rather than designed. One component, one look:
+    the checked segment wears the accent as a tint (the [seg] rule in the
+    stylesheet), the same grammar everywhere.
+    """
+
+    picked = Signal(str)
+
+    def __init__(self, specs, parent=None):
+        """specs: one (value, label) or (value, label, tooltip) per segment."""
+        super().__init__(parent)
+        self.buttons = {}
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        for spec in specs:
+            value, label = spec[0], spec[1]
+            tip = spec[2] if len(spec) > 2 else ""
+            b = QPushButton(label)
+            b.setCheckable(True)
+            mark_seg(b)
+            b.setCursor(Qt.PointingHandCursor)
+            if tip:
+                b.setToolTip(tip)
+            b.clicked.connect(
+                lambda _=False, v=value: self.picked.emit(str(v)))
+            self._group.addButton(b)
+            self.buttons[value] = b
+            row.addWidget(b)
+
+    def set_current(self, value) -> None:
+        """Mirror what the hardware holds (signals blocked: never a write)."""
+        for v, b in self.buttons.items():
+            with QSignalBlockerSafe(b):
+                b.setChecked(v == value)
+
+    def set_enabled_all(self, enabled: bool, tip: str = "") -> None:
+        for b in self.buttons.values():
+            b.setEnabled(enabled)
+            if tip or not enabled:
+                b.setToolTip(tip)
+
+
+class PendingBar(QWidget):
+    """Apply + Revert + the pending sentence: the one grammar for every
+    explicit write (charge limit, frequency, curves, undervolt).
+
+    The four cards each hand-rolled this row, which is how "unsaved
+    changes", "80% pending" and "3.00 GHz pending" ended up as three
+    dialects of the same fact. The card owns its state machine and calls
+    `sync` with the result; this widget renders it, so the wording and
+    the offline-disable cannot drift again.
+    """
+
+    def __init__(self, extra: QPushButton | None = None, parent=None):
+        super().__init__(parent)
+        self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setProperty("primary", True)
+        self.revert_btn = QPushButton("Revert")
+        self.revert_btn.setToolTip("Discard the pending change")
+        self.pending = QLabel("")
+        self.pending.setWordWrap(True)
+        self.pending.setFont(ui_font(TYPE_BODY, bold=True))
+        self.pending.setVisible(False)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(SPACE)
+        if extra is not None:
+            row.addWidget(extra)
+        row.addStretch(1)
+        row.addWidget(self.revert_btn)
+        row.addWidget(self.apply_btn)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        outer.addLayout(row)
+        outer.addWidget(self.pending)
+
+    def sync(self, *, online: bool, can_apply: bool, can_revert: bool,
+             apply_what: str = "", tip: str = "", state: str = "",
+             state_colour: str | None = None,
+             idle_tip: str = "Nothing pending; pick a value first") -> None:
+        self.apply_btn.setEnabled(online and can_apply)
+        self.revert_btn.setEnabled(online and can_revert)
+        self.apply_btn.setText(f"Apply {apply_what}" if apply_what
+                               else "Apply")
+        if online and can_apply:
+            self.apply_btn.setToolTip(tip)
+        elif online:
+            self.apply_btn.setToolTip(idle_tip)
+        else:
+            self.apply_btn.setToolTip(
+                "The daemon is not running, so nothing can be written")
+        if state:
+            self.pending.setText(state)
+            self.pending.setStyleSheet(
+                f"color:{state_colour or THEME['accent']}")
+            self.pending.setVisible(True)
+        else:
+            self.pending.setVisible(False)
+
+
 class StatCard(Card):
-    """Big number + progress bar + sub-line.  Every reading looks the same,
-    so a glance down the row compares them instead of re-reading them."""
+    """Big number + meter + sparkline + sub-line.  Every reading looks the
+    same, so a glance down the row compares them instead of re-reading
+    them."""
 
     def __init__(self, title: str, parent=None):
         super().__init__(title, parent)
@@ -1335,9 +1671,8 @@ class StatCard(Card):
         self.value = QLabel("?")
         self.value.setFont(ui_font(TYPE_DISPLAY, bold=True))
         self.value.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.bar = QProgressBar()
-        self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(H_BAR)
+        self.meter = Meter()
+        self.spark = Sparkline()
         self.sub = QLabel("")
         self.sub.setWordWrap(True)
         self.sub.setFont(ui_font(TYPE_BODY))
@@ -1346,7 +1681,8 @@ class StatCard(Card):
         # dashboard stretches it to fill the window.
         self.box.addStretch(1)
         self.box.addWidget(self.value)
-        self.box.addWidget(self.bar)
+        self.box.addWidget(self.meter)
+        self.box.addWidget(self.spark)
         self.box.addWidget(self.sub)
         self.box.addStretch(1)
         # One height for every tile: a sub-line that wraps to two lines is
@@ -1377,22 +1713,23 @@ class StatCard(Card):
 
     def show(self, text: str, frac: float | None, sub: str,
              colour: str | None = None, chip: str | None = None,
-             chip_colour: str | None = None):
+             chip_colour: str | None = None, tick: float | None = None,
+             hist=None):
+        """Set the whole tile in one call.
+
+        `frac` is the meter's fraction, already scaled by the caller to the
+        range that means something for this reading; None means no data,
+        which hides the meter because no data is not zero.  `tick` marks a
+        ceiling the user chose (the charge limit, the frequency cap).
+        `hist` is the raw reading the sparkline tracks, in its own units;
+        None is a gap in the line, not a zero.
+        """
         accent = colour or THEME["accent"]
         self.value.setText(text)
         self.value.setStyleSheet(f"color:{accent}")
-        if frac is None:
-            self.bar.setValue(0)
-            self.bar.setEnabled(False)
-        else:
-            self.bar.setEnabled(True)
-            self.bar.setRange(0, 1000)
-            self.bar.setValue(int(max(0.0, min(1.0, frac)) * 1000))
-        self.bar.setStyleSheet(
-            f"QProgressBar{{background:{THEME['bar_bg']};border:none;"
-            f"border-radius:{R_BAR}px}}"
-            f"QProgressBar::chunk{{background:{accent};"
-            f"border-radius:{R_BAR}px}}")
+        self.meter.set_data(frac, accent, tick)
+        self.spark.set_colour(accent)
+        self.spark.push(hist)
         self.sub.setText(sub)
         # An empty sub-line is hidden rather than left as a blank row: the
         # temperature cards no longer carry one, and a reserved empty line
@@ -1415,14 +1752,120 @@ def scrolled(page: QWidget) -> QScrollArea:
 
 
 def page_layout(widget: QWidget) -> QVBoxLayout:
-    """The standard page frame: one margin and one gap for all eight sections.
+    """The standard page frame: one margin and one gap for every section.
 
-    Every tab used to repeat the same three lines; centralising them is what
+    Every page used to repeat the same three lines; centralising them is what
     keeps a card on the Dashboard aligned with a card on Settings."""
     lay = QVBoxLayout(widget)
     lay.setContentsMargins(PAGE_PAD, 18, PAGE_PAD, 18)
     lay.setSpacing(PAGE_GAP)
     return lay
+
+
+class PairLayout(QLayout):
+    """Two widgets side by side while both fit, stacked once they do not.
+
+    Half a laptop panel is a real way to run this window, and the
+    Performance page is the stress case: two fan-curve cards next to
+    each other need about a thousand pixels, so at 960 px (half the
+    reference machine's 1920 px panel, sidebar open) a plain QHBoxLayout
+    handed the page a horizontal scrollbar, the one navigation nobody
+    thinks to look for.  The switch is decided by the children's own
+    minimum widths, so it is a fact about the widgets rather than a
+    magic number about this page, and it re-decides on every resize.
+    """
+
+    def __init__(self, gap=PAGE_GAP, parent=None):
+        super().__init__(parent)
+        self._items: list = []
+        self._gap = gap
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        if 0 <= i < len(self._items):
+            return self._items.pop(i)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientations(Qt.Horizontal)
+
+    def hasHeightForWidth(self):
+        # The pair's height depends on whether it stacks, which depends
+        # on the width, so the hosting QVBoxLayout must ask heightForWidth
+        # rather than taking sizeHint's side-by-side height and then
+        # clipping the second card.
+        return True
+
+    def _stacked(self, w: int) -> bool:
+        if len(self._items) != 2:
+            return len(self._items) > 2
+        need = (self._items[0].minimumSize().width()
+                + self._items[1].minimumSize().width() + self._gap)
+        return w < need
+
+    def minimumSize(self):
+        # The narrowest the pair can ever be is the stacked shape: either
+        # child at full row width.  Side-by-side would report about a
+        # thousand pixels here and push a horizontal scrollbar back into
+        # the page.
+        if not self._items:
+            return QSize(0, 0)
+        w = max(i.minimumSize().width() for i in self._items)
+        h = (sum(i.minimumSize().height() for i in self._items)
+             + self._gap * (len(self._items) - 1))
+        return QSize(w, h)
+
+    def sizeHint(self):
+        if len(self._items) < 2:
+            return self._items[0].sizeHint() if self._items else QSize(0, 0)
+        w = (self._items[0].sizeHint().width()
+             + self._items[1].sizeHint().width() + self._gap)
+        h = max(i.sizeHint().height() for i in self._items)
+        return QSize(w, h)
+
+    def heightForWidth(self, w):
+        if not self._items:
+            return 0
+        if len(self._items) == 1:
+            return self._items[0].heightForWidth(w)
+        if self._stacked(w):
+            return (self._items[0].sizeHint().height()
+                    + self._items[1].sizeHint().height() + self._gap)
+        return max(i.sizeHint().height() for i in self._items)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        if not self._items:
+            return
+        if len(self._items) == 1:
+            self._items[0].setGeometry(rect)
+            return
+        if self._stacked(rect.width()):
+            y = rect.y()
+            for it in self._items:
+                h = it.sizeHint().height()
+                it.setGeometry(QRect(rect.x(), y, rect.width(), h))
+                y += h + self._gap
+        else:
+            each = (rect.width() - self._gap) / 2
+            self._items[0].setGeometry(
+                QRect(rect.x(), rect.y(), each, rect.height()))
+            self._items[1].setGeometry(
+                QRect(rect.x() + each + self._gap, rect.y(),
+                      rect.width() - each - self._gap, rect.height()))
+
+    @property
+    def stacked(self) -> bool:
+        """Whether the pair is currently stacked (for the smoke test)."""
+        return self._stacked(self.geometry().width())
 
 
 # --------------------------------------------------------------------------
@@ -1623,6 +2066,27 @@ class CurveCanvas(QWidget):
                 p.setPen(QPen(col.darker(140) if hot else col, 2))
                 p.setBrush(QBrush(col.lighter(130) if hot else col))
                 p.drawEllipse(QPointF(cx, cy), r, r)
+
+            # The active point's exact values, in a bubble by the handle:
+            # the two numbers an edit is about, without reading the table
+            # below. Dragging, hovering and the keyboard selection all
+            # count as active, so mouse and keyboard see the same help.
+            active = self._drag if self._drag is not None else self._hover
+            if active is None and focused:
+                active = self._kb
+            if active is not None and active < len(self.temps):
+                txt = f"{self.temps[active]}°C · {self.speeds[active + 1]}%"
+                fm = p.fontMetrics()
+                bw = fm.horizontalAdvance(txt) + 12
+                cx = self._x(self.temps[active])
+                cy = self._y(self.speeds[active + 1])
+                bx = min(max(cx - bw / 2, plot.left()), plot.right() - bw)
+                by = max(plot.top() + 4, cy - 25)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(col))
+                p.drawRoundedRect(QRectF(bx, by, bw, 17), 6, 6)
+                p.setPen(QPen(QColor(text_on(col.name()))))
+                p.drawText(QRectF(bx, by, bw, 17), Qt.AlignCenter, txt)
         else:
             p.setPen(QPen(lab))
             p.drawText(plot, Qt.AlignCenter, "no curve data")
@@ -1749,8 +2213,22 @@ class CurveCanvas(QWidget):
 # --------------------------------------------------------------------------
 # sections
 # --------------------------------------------------------------------------
+# The sidebar's order, in one tuple beside the pages it names: the
+# Dashboard's "Right now" links are built from it before the window's own
+# section table exists, and the smoke test pins the two against each other.
+SECTION_ORDER = ("Dashboard", "Performance", "Power", "Devices",
+                 "Profiles", "Settings")
+
 
 class DashboardTab(QWidget):
+    """The status page: nine tiles, a summary card whose rows are links to
+    the pages that own each setting, and the system facts.
+
+    Read-only by design. The "Right now" card is a table of contents rather
+    than a second set of controls: every row jumps to the page that can
+    change it, which is what makes a summary and the pages it points at
+    feel like one app instead of six."""
+
     def __init__(self, win, parent=None):
         super().__init__(parent)
         self.setObjectName("Page")
@@ -1804,10 +2282,27 @@ class DashboardTab(QWidget):
         lay.addWidget(self.syscard)
         lay.addStretch(1)
 
+        # One link per setting, named by what it shows and pointing at the
+        # page that owns the control. The label is the link (a quiet
+        # text-height button, [link] in the stylesheet) and the value
+        # beside it is the reading, so the row stays a row.
         self.mode_rows = {}
-        for label in ("Performance", "Fan mode", "Cooler boost",
-                      "Charge limit", "Graphics"):
-            row, v = kv_row(label, self.modes)
+        for label, page in (("Performance", 1), ("Fan mode", 1),
+                            ("Cooler boost", 1), ("Charge limit", 2),
+                            ("Graphics", 3)):
+            row = QHBoxLayout()
+            row.setSpacing(SPACE + 2)
+            b = QPushButton(label)
+            b.setProperty("link", True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(f"Open the {SECTION_ORDER[page]} page")
+            b.clicked.connect(
+                lambda _=False, n=page: self.win.tabs.setCurrentIndex(n))
+            v = QLabel("?")
+            v.setFont(ui_font(TYPE_BODY, bold=True))
+            v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            row.addWidget(b, 0)
+            row.addWidget(v, 1)
             self.modes.box.addLayout(row)
             self.mode_rows[label] = v
 
@@ -1816,14 +2311,19 @@ class DashboardTab(QWidget):
         for card, d in ((self.cpu, cpu), (self.gpu, gpu)):
             t = d.get("temp")
             # The temperature, its bar and its colour, and nothing else:
-            # no band word (the colour says it), no duty number (that
-            # belongs to the fan card beside this one, which names it),
-            # no sub-line.  The colour is the reading's band, which is
-            # the one thing a glance cannot get from the number itself.
+            # no band word (the colour says it), no duty number (the fan
+            # cards carry no duty at all; the RPM is the fan's whole
+            # reading), no sub-line.  The colour is the reading's band,
+            # which is the one thing a glance cannot get from the number
+            # itself.  The bar is scaled to 30..90 °C (see TEMP_METER_*),
+            # so an idle machine and a loaded one sit in visibly
+            # different places on the track instead of both hovering
+            # mid-bar.
             card.show(f"{t}°C" if t is not None else "?",
-                      (t / 100.0) if t is not None else None,
+                      temp_frac(t),
                       "",
-                      temp_color(t))
+                      temp_color(t),
+                      hist=t)
         # Where the temperature comes from, on the card that shows it: the
         # EC's own sensor, the same one the firmware's fan loop steers by,
         # so it can read a few degrees under coretemp's per-core sensors
@@ -1836,7 +2336,6 @@ class DashboardTab(QWidget):
                 "sensors can read a few degrees higher.")
         for card, d in ((self.cpu_rpm, cpu), (self.gpu_rpm, gpu)):
             rpm = d.get("rpm")
-            pct = d.get("fan_pct")
             # `is not None`, not truthiness: a stopped fan reads 0 RPM and
             # that is a real answer, not a missing daemon.
             if rpm is None:
@@ -1845,18 +2344,13 @@ class DashboardTab(QWidget):
                        "no tachometer reading")
                 card.show("?", None, sub, COL_DEAD)
             else:
-                # The RPM is the number, the duty is the bar, and neither
-                # needs a caption: the card is named "CPU fan", a bar under
-                # a fan's RPM reads as how hard it runs, and a sub-line
-                # saying so was one more line of text to read past.  The
-                # colour is the accent, not the temperature's: a warm chip
-                # must not paint a healthy fan amber, or four tiles shout
-                # on a machine doing nothing - the temperature cards
-                # beside these already carry the heat.
-                card.show(f"{rpm:,}",
-                          (pct / 100.0) if pct is not None else None,
-                          "",
-                          THEME["accent"])
+                # The RPM is the whole reading: the number, and its own
+                # history as the line.  The duty bar is gone.  The duty is
+                # the firmware's target, not a speed, and under a number
+                # that already says how fast the fan turns it read as a
+                # second gauge of the same fact (or, on a firmware that
+                # publishes no duty, as a dead one).
+                card.show(f"{rpm:,}", None, "", THEME["accent"], hist=rpm)
         self._refresh_sys(st)
 
         bat = st.get("battery") or {}
@@ -1877,7 +2371,7 @@ class DashboardTab(QWidget):
         status = (bat.get("status") or "").strip()
         word = status.lower()
         # The chip names the state and colours it by whether it wants your
-        # attention.  Charging and full are simply fine (green); "not
+        # attention. Charging and full are simply fine (green); "not
         # charging" while on AC is the one state people actually ask about -
         # usually the charge limit doing its job, so it takes the amber that
         # means "look, but nothing is wrong"; everything else, including
@@ -1890,8 +2384,10 @@ class DashboardTab(QWidget):
             chip_col = THEME["accent"]
         # The battery is not a temperature, so it does not wear the heat-map
         # colours; it wears the brand accent, which is what the app uses for
-        # "a value we are reporting" everywhere else.  (It used to be green
-        # whatever the charge was, so 8% on battery looked as "fine" as 100%.)
+        # "a value we are reporting" everywhere else.  The charge limit is
+        # drawn as the tick on the meter: a bar that fills to a notch and
+        # stops reads as the limit doing its job, where a bar that sits at
+        # 80% forever with nothing marking why reads as stuck.
         self.battery.show(
             f"{pct}%" if pct is not None else "?",
             (pct / 100.0) if pct is not None else None,
@@ -1903,7 +2399,9 @@ class DashboardTab(QWidget):
             ] if x),
             THEME["accent"],
             chip=(status or ""),
-            chip_colour=chip_col)
+            chip_colour=chip_col,
+            tick=(limit / 100.0) if limit is not None else None,
+            hist=pct)
 
         rows = {
             "Performance": st.get("shift", {}).get("current"),
@@ -1965,13 +2463,20 @@ class DashboardTab(QWidget):
         if cur:
             self.cpu_hz.show(
                 f"{core.khz_to_ghz(cur)} GHz",
+                # The bar fills against the chip's own hardware maximum,
+                # with the cap you applied drawn as the tick: idle sits
+                # low because the CPU *is* barely running, and a capped
+                # machine shows both the ceiling and where it was set,
+                # instead of a bar that can never pass the cap.
                 (cur / ceiling) if ceiling else None,
                 # The value already says the running speed; the sub-line's
                 # one job is the limit (short, so the tile stays narrow
                 # enough for the column minimums to equalise).
                 (f"limit at {core.khz_to_ghz(cap)} GHz" if cap
                  else "running now"),
-                THEME["accent"])
+                THEME["accent"],
+                tick=(cap / ceiling) if (cap and ceiling) else None,
+                hist=cur)
         else:
             self.cpu_hz.show("?", None, "no cpufreq reading", COL_DEAD)
 
@@ -1987,7 +2492,7 @@ class DashboardTab(QWidget):
             sub = (f"1-min load {loadavg:.2f}" if loadavg is not None
                    else f"{freq.get('policies') or '?'} cores")
             self.cpu_load.show(f"{busy:.0f}%", busy / 100.0, sub,
-                               THEME["accent"])
+                               THEME["accent"], hist=busy)
         elif loadavg is not None:
             self.cpu_load.show(
                 "?", None, f"1-min load {loadavg:.2f} · needs the daemon",
@@ -2001,7 +2506,10 @@ class DashboardTab(QWidget):
         # unprivileged front-end on purpose: the daemon talks to the
         # kernel and nothing else.  NVML wins over the kernel's answer
         # because on a hybrid machine the kernel names the iGPU while
-        # NVML names the discrete card.
+        # NVML names the discrete card.  There is no published ceiling
+        # to scale a meter against, so this tile has no meter (the old
+        # dead empty bar was the bug); the sparkline carries the trend,
+        # which is the part of the reading a number alone cannot show.
         g = core.gpu_clock_with_nvml(sysf.get("gpu"))
         if g and g.get("mhz"):
             sub = g.get("source") or "GPU"
@@ -2012,7 +2520,8 @@ class DashboardTab(QWidget):
             # what kept the dashboard's columns from ever lining up at
             # window sizes below ~1100 px.
             self.gpu_hz.show(
-                f"{g['mhz'] / 1000:.2f} GHz", None, sub, THEME["accent"])
+                f"{g['mhz'] / 1000:.2f} GHz", None, sub, THEME["accent"],
+                hist=g["mhz"])
         else:
             self.gpu_hz.show(
                 "?", None,
@@ -2029,378 +2538,104 @@ class DashboardTab(QWidget):
                 f"{m['used_kib'] / gib:.1f} GiB",
                 (m.get("used_pct") or 0.0) / 100.0,
                 f"of {m['total_kib'] / gib:.1f} GiB",
-                THEME["accent"])
+                THEME["accent"],
+                hist=m.get("used_pct"))
         else:
             self.memory.show("?", None, "no memory info", COL_DEAD)
 
 
-class PerformanceTab(QWidget):
-    def __init__(self, win, parent=None):
-        super().__init__(parent)
-        self.setObjectName("Page")
-        self.win = win
-        lay = page_layout(self)
+# --------------------------------------------------------------------------
+# the Performance page: shift, boost, fan mode, the two curves, and the
+# two advanced CPU cards
+# --------------------------------------------------------------------------
 
-        card = Card("Performance mode (shift)")
-        self.btns = QButtonGroup(self)
-        self.btns.setExclusive(True)
+class ShiftCard(Card):
+    """The four shift modes, one segmented control."""
+
+    TIPS = {"eco": "Silent and cool",
+            "comfort": "Everyday",
+            "sport": "Sustained load",
+            "turbo": "Maximum, and loud"}
+
+    def __init__(self, win, parent=None):
+        super().__init__("Performance mode", parent)
+        self.win = win
+        self.ctrl = SegmentedControl(
+            [(m, m.capitalize(), self.TIPS[m])
+             for m in ("eco", "comfort", "sport", "turbo")])
+        self.ctrl.picked.connect(
+            lambda mode: self.win.set_key("shift", mode))
+        # The window and the smoke test address the segments directly;
+        # one name, kept beside the control that owns them.
+        self.buttons = self.ctrl.buttons
+        self.box.addWidget(self.ctrl)
+
+    def refresh(self, st: dict, online: bool):
+        cur = (st.get("shift") or {}).get("current")
+        avail = (st.get("shift") or {}).get("available") or []
+        self.ctrl.set_current(cur)
+        for name, b in self.buttons.items():
+            blocked = bool(avail) and name not in avail
+            b.setEnabled(not blocked and online)
+            b.setToolTip("not supported by this EC firmware" if blocked
+                         else self.TIPS[name])
+
+
+class FanModeCard(Card):
+    """auto / silent / advanced: the driver's own three fan regimes."""
+
+    def __init__(self, win, parent=None):
+        super().__init__("Fan mode", parent)
+        self.win = win
         row = QHBoxLayout()
         row.setSpacing(SPACE)
-        self.buttons = {}
-        for name in ("eco", "comfort", "sport", "turbo"):
-            b = QPushButton(name.capitalize())
-            b.setToolTip({
-                "eco": "Silent and cool",
-                "comfort": "Everyday",
-                "sport": "Sustained load",
-                "turbo": "Maximum, and loud",
-            }[name])
-            b.setCheckable(True)
-            mark_checked(b)
-            b.clicked.connect(lambda _=False, n=name: self.win.set_key("shift", n))
-            self.btns.addButton(b)
-            self.buttons[name] = b
-            row.addWidget(b)
-        card.box.addLayout(row)
-        lay.addWidget(card)
+        self.ctrl = SegmentedControl(
+            [(m, m.capitalize()) for m in ("auto", "silent", "advanced")])
+        self.ctrl.picked.connect(lambda m: self.win.set_key("fan", m))
+        self.buttons = self.ctrl.buttons
+        row.addWidget(self.ctrl)
+        row.addStretch(1)
+        self.box.addLayout(row)
 
-        boost = Card("Cooling")
+    def refresh(self, st: dict, online: bool):
+        cur = (st.get("fan") or {}).get("current")
+        self.ctrl.set_current(cur)
+        self.ctrl.set_enabled_all(online)
+
+
+class BoostCard(Card):
+    """Cooler Boost: the one oversized control in the app (the [hero]
+    rule in the stylesheet is its height token)."""
+
+    def __init__(self, win, parent=None):
+        super().__init__("Cooler boost", parent)
+        self.win = win
         self.boost_btn = QPushButton("COOLER BOOST: hold both fans at 100%")
         self.boost_btn.setCheckable(True)
-        # The one oversized control in the app: its height comes from the
-        # [hero="true"] rule in the stylesheet, so it is a token like every
-        # other size rather than a number set here.
         self.boost_btn.setProperty("hero", True)
         self.boost_btn.setFont(ui_font(TYPE_H2, bold=True))
         self.boost_btn.setCursor(Qt.PointingHandCursor)
-        self.boost_btn.setToolTip("Both fans at full speed, until you turn it off")
+        self.boost_btn.setToolTip(
+            "Both fans at full speed, until you turn it off")
         self.boost_btn.clicked.connect(self._boost)
-        boost.box.addWidget(self.boost_btn)
-        lay.addWidget(boost)
-
-        # ---- graphics mode (MUX) -----------------------------------------
-        # Same place MSI Center puts "Graphics Switch", and the same trade:
-        # discrete is faster and hybrid is cooler and longer-running.
-        gfx = Card("Graphics mode (MUX)")
-        self.gfx_rows = {}
-        for label in ("running now", "at next boot"):
-            row, v = kv_row(label, gfx)
-            gfx.box.addLayout(row)
-            self.gfx_rows[label] = v
-
-        grow = QHBoxLayout()
-        grow.setSpacing(SPACE)
-        self.gfx_btns = QButtonGroup(self)
-        self.gfx_btns.setExclusive(True)
-        self.gfx_buttons = {}
-        for mode in core.MUX_MODES:
-            b = QPushButton(core.MUX_LABELS[mode])
-            b.setCheckable(True)
-            mark_checked(b)
-            b.clicked.connect(lambda _=False, m=mode: self._graphics(m))
-            self.gfx_btns.addButton(b)
-            self.gfx_buttons[mode] = b
-            grow.addWidget(b, 1)
-        self.gfx_revert = QPushButton("Undo last switch")
-        self.gfx_revert.clicked.connect(self._graphics_revert)
-        grow.addWidget(self.gfx_revert, 0)
-        gfx.box.addLayout(grow)
-
-        self.gfx_warn = QLabel("")
-        self.gfx_warn.setWordWrap(True)
-        self.gfx_warn.setVisible(False)
-        gfx.box.addWidget(self.gfx_warn)
-        # The one paragraph that earns its keep: a switch is a reboot-backed,
-        # firmware-level act on a register only reverse engineering has
-        # proven, and pretending it is as safe as a fan mode is the worse
-        # lie.  Everything else about the page explains itself.
-        self.gfx_note = QLabel(
-            f"Applies at the next reboot; this session is unaffected.  Off "
-            f"unless \"AllowMuxSwitch\" is set; on firmware the MUX was "
-            f"never proven for, it can leave the machine without a display.  "
-            f"The previous value is backed up first.")
-        self.gfx_note.setWordWrap(True)
-        self.gfx_note.setStyleSheet(notice_style(COL_WARM))
-        gfx.box.addWidget(self.gfx_note)
-        lay.addWidget(gfx)
-
-        # ---- display overdrive --------------------------------------------
-        # Dragon Center's other panel toggle.  On the machines it was
-        # measured on it is one bit of a register the model already knows
-        # (on this project's GS66, the same byte as the webcam and the MUX
-        # state), so it appears only when a model file proves the bit and
-        # toggles instantly; there is no reboot wait like the MUX has.
-        panel = Card("Panel")
-        prow = QHBoxLayout()
-        prow.setSpacing(SPACE)
-        row, self.od_val = kv_row("display overdrive", panel)
-        prow.addLayout(row)
-        self.od_btns = QButtonGroup(self)
-        self.od_btns.setExclusive(True)
-        self.od_buttons = {}
-        for key, label in (("on", "On"), ("off", "Off")):
-            b = QPushButton(label)
-            b.setCheckable(True)
-            mark_checked(b)
-            b.clicked.connect(lambda _=False, k=key: self._overdrive(k))
-            self.od_btns.addButton(b)
-            self.od_buttons[key] = b
-            prow.addWidget(b)
-        prow.addStretch(1)
-        panel.box.addLayout(prow)
-        self.od_note = QLabel("")
-        self.od_note.setWordWrap(True)
-        self.od_note.setVisible(False)
-        panel.box.addWidget(self.od_note)
-        lay.addWidget(panel)
-
-        # ---- devices: the driver's own toggles ----------------------------
-        # These are msi-ec sysfs attributes, not model registers: the
-        # driver creates each one only on firmware that has the feature,
-        # so the control is offered exactly when the attribute exists,
-        # the same rule the shift and fan buttons follow.  The daemon
-        # already writes them through its validated, read-back `set`
-        # path; this card is only the front-end that was missing.
-        dev = Card("Devices & keys")
-        # (daemon key, row label, choices, tooltip)
-        self._dev_specs = (
-            ("webcam", "webcam", ("on", "off"),
-             "Power the built-in camera at the EC level; reversible"),
-            ("super_battery", "super battery", ("on", "off"),
-             "MSI's lowest-power mode; only some firmwares have it"),
-            ("fn_key", "Fn key on", ("left", "right"),
-             "Which side the Fn key sits on (left is the factory layout)"),
-            ("win_key", "Win key on", ("left", "right"),
-             "Which side the Win key sits on"),
-        )
-        self.dev_val = {}
-        self.dev_btns = {}
-        self._dev_cur = {}
-        for key, label, choices, tip in self._dev_specs:
-            drow = QHBoxLayout()
-            drow.setSpacing(SPACE)
-            row, v = kv_row(label, dev)
-            drow.addLayout(row)
-            btns = {}
-            for ch in choices:
-                b = QPushButton(ch.capitalize())
-                b.setCheckable(True)
-                mark_checked(b)
-                b.setToolTip(tip)
-                b.clicked.connect(
-                    lambda _=False, k=key, c=ch: self._device(k, c))
-                btns[ch] = b
-                drow.addWidget(b)
-            drow.addStretch(1)
-            dev.box.addLayout(drow)
-            self.dev_val[key] = v
-            self.dev_btns[key] = btns
-        lay.addWidget(dev)
-        lay.addStretch(1)
-
-        self._avail = []
-        self._gfx: dict = {}
-        self._od: dict = {}
-
-    def _overdrive(self, key: str):
-        # One honest rule: same-value clicks are the same no-op everywhere,
-        # so the write never happens when the EC already agrees.
-        if self._od.get("on") == (key == "on"):
-            return
-        self.win.send({"cmd": "overdrive", "action": "set",
-                       "on": key == "on"}, tag="overdrive")
-
-    def _device(self, key: str, choice: str):
-        """One of the Devices & keys buttons; same-value clicks are no-ops."""
-        if self._dev_cur.get(key) == choice:
-            return
-        self.win.set_key(key, choice)
+        self.box.addWidget(self.boost_btn)
 
     def _boost(self):
         self.win.set_key("cooler_boost", self.boost_btn.isChecked())
 
-    def _graphics(self, mode: str):
-        g = self._gfx or {}
-        if g.get("requested") == mode and not g.get("reboot_required"):
-            self.win.flash(f"already in {MUX_SHORT.get(mode, mode)} mode")
-            return
-        answer = QMessageBox.warning(
-            self, "Switch graphics mode",
-            f"Switch the graphics mode to {core.MUX_LABELS[mode]}?\n\n"
-            "This writes the graphics request into the UEFI variable "
-            f"{core.MUX_VAR_NAME} (byte 5 when the firmware speaks the "
-            "three-mode protocol, byte 1 otherwise) and arms the EC switch "
-            "trigger, EC 0x2e bit 6 on firmware without the marker.  It "
-            "takes effect at the NEXT REBOOT: nothing changes in this "
-            "session.\n\n"
-            "On a laptop whose MUX was never reverse engineered this can "
-            "leave the machine without a display, and recovery would then "
-            "mean resetting the firmware.  The current value is saved to a "
-            "backup first, and “Undo last switch” restores it.\n\n"
-            "Switch now and reboot later?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer == QMessageBox.Yes:
-            self.win.send({"cmd": "graphics", "action": "set", "mode": mode},
-                          tag="graphics")
-
-    def _graphics_revert(self):
-        backup = (self._gfx or {}).get("backup") or {}
-        answer = QMessageBox.warning(
-            self, "Undo graphics switch",
-            "Restore the graphics mode saved before the last switch "
-            f"({core.MUX_LABELS.get(backup.get('requested'), '?')})?\n\n"
-            "As with the switch itself, this needs a reboot to take effect.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer == QMessageBox.Yes:
-            self.win.send({"cmd": "graphics", "action": "revert"},
-                          tag="graphics")
-
-    def refresh_graphics(self, st: dict):
-        g = st.get("graphics") or {}
-        self._gfx = g
-        self.gfx_rows["running now"].setText(
-            core.MUX_LABELS.get(g.get("effective")) or "unknown")
-        pending = bool(g.get("reboot_required"))
-        self.gfx_rows["at next boot"].setText(
-            (core.MUX_LABELS.get(g.get("requested")) or "unknown")
-            + ("  ·  reboot required" if pending else ""))
-
-        online = self.win.online
-        model_mux = core.feature("mux")
-        # The variable's own capability bits, when the firmware states them:
-        # a machine whose firmware says "no discrete" must refuse that one
-        # mode with the reason, not offer a button that can only fail.
-        caps = g.get("caps") or {}
-        discrete_banned = caps.get("discrete") is False
-        enabled = bool(g.get("enabled")) and bool(online) and model_mux
-        for mode, b in self.gfx_buttons.items():
-            with QSignalBlockerSafe(b):
-                b.setChecked(mode == g.get("requested"))
-            banned = mode == core.MUX_DISCRETE and discrete_banned
-            b.setEnabled(enabled and not banned)
-            if banned:
-                tip = ("the variable says this firmware does not offer "
-                       "discrete mode")
-            elif not model_mux:
-                tip = ("no model definition for this laptop enables the "
-                       "graphics switch")
-            elif not online:
-                tip = "the daemon is offline"
-            elif not enabled:
-                tip = ("set “AllowMuxSwitch”: true in the config to enable "
-                       "this")
-            else:
-                tip = ""
-            b.setToolTip(tip)
-        has_backup = bool(g.get("backup"))
-        self.gfx_revert.setEnabled(enabled and has_backup)
-        self.gfx_revert.setToolTip(
-            "Restore the value saved before the last switch" if has_backup
-            else "nothing has been switched yet")
-
-        # One status line, and it says the *reason* a control is dead rather
-        # than leaving a greyed-out button to be interpreted.
-        if not model_mux:
-            note = ("no model definition for this laptop enables the graphics "
-                    "switch; run `msi-control detect` and see CONTRIBUTING.md")
-            style = notice_style(muted_color(self))
-        elif not g.get("supported", True):
-            note = ("✗ this firmware exposes neither the EC graphics bit nor "
-                    f"the {core.MUX_VAR_NAME} variable; the switch is not "
-                    "available here")
-            style = notice_style(COL_CRIT, COL_CRIT)
-        elif not g.get("enabled"):
-            note = ("switching is disabled; set “AllowMuxSwitch”: true in "
-                    f"{core.config_path()} and restart msi-controld")
-            style = notice_style(muted_color(self))
-        elif not online:
-            note = "the daemon is offline, so nothing can be written"
-            style = notice_style(muted_color(self))
-        elif discrete_banned:
-            note = ("this firmware does not offer discrete mode; hybrid "
-                    "remains available")
-            style = notice_style(COL_WARM, COL_WARM)
-        elif pending:
-            note = "a reboot is required for the requested mode to apply"
-            style = notice_style(COL_HOT, COL_HOT)
-        else:
-            note = ""
-            style = ""
-        self.gfx_warn.setText(note)
-        self.gfx_warn.setStyleSheet(style)
-        self.gfx_warn.setVisible(bool(note))
-
-    def refresh_devices(self, st: dict):
-        """Mirror the driver's device attributes into their card.
-
-        A None value means the driver did not create the attribute, which
-        is the firmware's own "not built in": the row shows "?" and its
-        buttons stay dead with a tooltip saying why, rather than a
-        control that can only fail.
-        """
-        online = bool(self.win.online)
-        for key, label, choices, tip in self._dev_specs:
-            cur = st.get(key)
-            self._dev_cur[key] = cur
-            self.dev_val[key].setText(cur if cur is not None else "?")
-            for ch, b in self.dev_btns[key].items():
-                with QSignalBlockerSafe(b):
-                    b.setChecked(cur is not None and ch == cur)
-                b.setEnabled(online and cur is not None)
-                b.setToolTip(tip if cur is not None else
-                             "this firmware does not expose this attribute")
-
-    def refresh_overdrive(self, st: dict):
-        od = st.get("overdrive") or {}
-        self._od = od
-        supported = bool(od.get("supported"))
-        on = od.get("on")
-        online = bool(self.win.online)
-        self.od_val.setText("on" if on else ("off" if on is not None else "?"))
-        enabled = supported and on is not None and online
-        for key, b in self.od_buttons.items():
-            with QSignalBlockerSafe(b):
-                b.setChecked(on is not None and (key == "on") == bool(on))
-            b.setEnabled(enabled)
-        if not supported:
-            note = ("no proven register in this laptop's model file, so the "
-                    "toggle stays off; an unproven EC bit is exactly the "
-                    "kind of write this app refuses")
-            style = notice_style(muted_color(self))
-        elif on is None:
-            note = ("the register is unreachable right now (daemon offline "
-                    "or the debug interface down)")
-            style = notice_style(muted_color(self))
-        elif not online:
-            note = "the daemon is offline, so nothing can be written"
-            style = notice_style(muted_color(self))
-        else:
-            note = ""
-            style = ""
-        self.od_note.setText(note)
-        self.od_note.setStyleSheet(style)
-        self.od_note.setVisible(bool(note))
-
-    def refresh(self, st: dict):
-        cur = st.get("shift", {}).get("current")
-        self._avail = st.get("shift", {}).get("available") or []
-        for name, b in self.buttons.items():
-            blocked = bool(self._avail) and name not in self._avail
-            b.setEnabled(not blocked and bool(self.win.online))
-            b.setToolTip("not supported by this EC firmware" if blocked else "")
-            with QSignalBlockerSafe(b):
-                b.setChecked(name == cur)
+    def refresh(self, st: dict, online: bool):
         on = st.get("cooler_boost") == "on"
         with QSignalBlockerSafe(self.boost_btn):
             self.boost_btn.setChecked(on)
-        self.boost_btn.setEnabled(bool(self.win.online))
+        self.boost_btn.setEnabled(online)
         self.boost_btn.setText("COOLER BOOST ON: tap to release"
                                if on else
                                "COOLER BOOST: hold both fans at 100%")
-        # Only restyle when it is actually on.  "On" is the same filled accent
-        # as every other selected control, so the tab has one meaning for one
-        # look; the amber this used to wear read as "hot", which Cooler Boost
-        # (the thing that *cools*) is the opposite of.
+        # Only restyle when it is actually on.  "On" is the same filled
+        # accent as every other selected control, so the page has one
+        # meaning for one look; the amber this used to wear read as
+        # "hot", which Cooler Boost (the thing that *cools*) is the
+        # opposite of.
         if on:
             self.boost_btn.setStyleSheet(
                 f"QPushButton{{background:{THEME['accent']};"
@@ -2410,9 +2645,284 @@ class PerformanceTab(QWidget):
                 f"border-color:{THEME['accent_hover']}}}")
         else:
             self.boost_btn.setStyleSheet("")
-        self.refresh_graphics(st)
-        self.refresh_overdrive(st)
-        self.refresh_devices(st)
+
+
+# Starting shapes for the curve editor: editor conveniences, not model
+# data. A click loads the shape into the editor as an unsaved edit,
+# exactly like dragging a handle; nothing reaches the EC until Apply.
+# Each shape obeys check_curve (thresholds strictly increasing, duties
+# non-decreasing), which the smoke test pins.
+CURVE_PRESETS = {
+    "quiet":   {"temps": [55, 65, 72, 78, 84, 90],
+                "speeds": [0, 25, 35, 45, 60, 75, 100]},
+    "balanced": {"temps": [45, 55, 63, 70, 78, 85],
+                 "speeds": [0, 30, 45, 55, 65, 80, 100]},
+    "performance": {"temps": [40, 50, 58, 65, 72, 80],
+                    "speeds": [20, 40, 55, 70, 80, 90, 100]},
+}
+
+
+class FanCurveCard(Card):
+    """One fan's curve: canvas, presets, the numbers, and the Apply row.
+
+    The curve carries **unsaved-change tracking**.  Without it the 1.5 s
+    poll re-adopted the EC's curve on every refresh and silently reverted
+    whatever the user had just dragged; the edit vanished mid-thought,
+    and the Apply button then applied the EC's own value back to the EC.
+    A refresh may now only replace the editor when the editor holds no
+    unsaved change, and the pending state clears by itself the moment
+    the EC agrees (i.e. the write landed).  Nothing is written
+    optimistically: the EC read-back is still the only thing that
+    clears the flag."""
+
+    def __init__(self, which: str, win, parent=None):
+        super().__init__(f"{which.upper()} fan curve", parent)
+        self.which = which
+        self.win = win
+        # Fan curves need this model's EC registers; without a model file
+        # they are simply unknown, so the editor is refused rather than
+        # allowed to write a guessed address.  Read once; the model cannot
+        # change while the process lives.
+        self.curve_ok = core.feature("fan_curve")
+        self.state: dict = {}                # the editor's curve
+        self.unsaved = False
+        self._ec_curve: dict | None = None   # what the EC last reported
+
+        self.canvas = CurveCanvas(which)
+        self.canvas.changed.connect(self._canvas_changed)
+        self.box.addWidget(self.canvas)
+
+        self.notice = Notice()
+        self.box.addWidget(self.notice)
+
+        # Presets: momentary buttons, not segments, because clicking one
+        # is an edit rather than a state; the pending sentence below
+        # shows what the editor now holds.
+        prow = QHBoxLayout()
+        prow.setSpacing(SPACE)
+        lab = QLabel("Start from")
+        lab.setFont(ui_font(TYPE_BODY))
+        lab.setStyleSheet(f"color:{muted_color(lab)}")
+        prow.addWidget(lab)
+        self.preset_btns = {}
+        for name in CURVE_PRESETS:
+            b = QPushButton(name.capitalize())
+            b.setToolTip("Load this shape into the editor (nothing is "
+                         "written until Apply)")
+            b.clicked.connect(lambda _=False, n=name: self._preset(n))
+            self.preset_btns[name] = b
+            prow.addWidget(b)
+        prow.addStretch(1)
+        self.box.addLayout(prow)
+
+        # The numbers, labelled by meaning.  The speeds row runs above the
+        # thresholds: speeds[0] is the duty below the first threshold, and
+        # every threshold i pairs with speeds[i + 1], so each threshold
+        # sits directly under the duty it triggers.  The old T1..T6 /
+        # S1..S7 captions said which array a box belonged to, which is a
+        # fact about the code, not about the fan.
+        self.spins_t: list = []
+        self.spins_s: list = []
+        trow = QGridLayout()
+        trow.setHorizontalSpacing(4)
+        trow.setVerticalSpacing(3)
+        lab_s = QLabel("fan speed %")
+        lab_s.setFont(ui_font(TYPE_MICRO, bold=True))
+        lab_s.setStyleSheet(f"color:{muted_color(lab_s)}")
+        trow.addWidget(lab_s, 0, 0)
+        lab_t = QLabel("steps at °C")
+        lab_t.setFont(ui_font(TYPE_MICRO, bold=True))
+        lab_t.setStyleSheet(f"color:{muted_color(lab_t)}")
+        trow.addWidget(lab_t, 1, 0)
+        for i in range(core.N_TEMPS):
+            sp = QSpinBox()
+            sp.setRange(core.TEMP_MIN, core.TEMP_MAX)
+            sp.setSuffix("°")
+            sp.setFixedWidth(52)
+            sp.setAccessibleName(f"{which.upper()} threshold {i + 1}")
+            sp.setToolTip(
+                "The fan steps up when the temperature passes this")
+            sp.valueChanged.connect(self._spin_changed)
+            self.spins_t.append(sp)
+            trow.addWidget(sp, 1, i + 2)
+        for i in range(core.N_SPEEDS):
+            sp = QSpinBox()
+            sp.setRange(core.SPEED_MIN, core.SPEED_MAX)
+            sp.setSuffix("%")
+            sp.setFixedWidth(48)
+            sp.setAccessibleName(f"{which.upper()} speed {i}")
+            sp.setToolTip("The duty below the first threshold" if i == 0
+                          else "The duty once the threshold above this "
+                          "column is passed")
+            sp.valueChanged.connect(self._spin_changed)
+            self.spins_s.append(sp)
+            trow.addWidget(sp, 0, i + 1)
+        self.box.addLayout(trow)
+
+        # Apply / Revert / Load factory, one grammar with every other
+        # explicit write.  Revert drops the pending edit; Load factory
+        # loads the firmware's own curve into the editor as a new edit.
+        self.factory_btn = QPushButton("Load factory")
+        self.factory_btn.setToolTip("Load the original firmware curve into "
+                                    "the editor (nothing is written until "
+                                    "you Apply)")
+        self.factory_btn.clicked.connect(self._load_factory)
+        self.pending = PendingBar(extra=self.factory_btn)
+        self.pending.apply_btn.clicked.connect(self._apply)
+        self.pending.revert_btn.clicked.connect(self._revert)
+        self.apply_btn = self.pending.apply_btn
+        self.revert_btn = self.pending.revert_btn
+        self.box.addWidget(self.pending)
+
+    # -- editing ------------------------------------------------------------
+
+    def _canvas_changed(self):
+        st = self.state
+        if not st:
+            return
+        st["temps"] = list(self.canvas.temps)
+        st["speeds"] = list(self.canvas.speeds)
+        self.unsaved = True
+        self._sync_spins()
+        self._update_actions()
+
+    def _spin_changed(self):
+        st = self.state
+        if not st:
+            return
+        st["temps"] = [sp.value() for sp in self.spins_t]
+        st["speeds"] = [sp.value() for sp in self.spins_s]
+        self.unsaved = True
+        self.canvas.set_curve(st["temps"], st["speeds"])
+        self._update_actions()
+
+    def _sync_spins(self):
+        st = self.state
+        if not st:
+            return
+        # Signals are blocked rather than guarded by a flag: a value the
+        # poll put here is not a user edit, and must not mark the curve
+        # unsaved on its way in.
+        for sp, v in zip(self.spins_t, st["temps"]):
+            sp.blockSignals(True)
+            sp.setValue(v)
+            sp.blockSignals(False)
+        for sp, v in zip(self.spins_s, st["speeds"]):
+            sp.blockSignals(True)
+            sp.setValue(v)
+            sp.blockSignals(False)
+
+    @staticmethod
+    def _same(a, b) -> bool:
+        return bool(a) and bool(b) and a.get("temps") == b.get("temps") \
+            and a.get("speeds") == b.get("speeds")
+
+    def _adopt(self, curve: dict) -> None:
+        """Make the editor hold exactly this curve (the EC's, a preset's)."""
+        self.state = {"temps": list(curve["temps"]),
+                      "speeds": list(curve["speeds"])}
+        self._sync_spins()
+        self.canvas.set_curve(self.state["temps"], self.state["speeds"])
+
+    def _check_valid(self) -> bool:
+        st = self.state or {}
+        try:
+            core.check_curve(st.get("temps"), st.get("speeds"))
+        except core.ValidationError as e:
+            # Visible as well as coloured: colour alone fails for a
+            # meaningful share of users, and an invisible warning is no
+            # warning at all.
+            self.notice.set_note(
+                f"✗ {e}: Apply is disabled until this is fixed", "crit")
+            return False
+        self.notice.set_note("", "info")
+        return True
+
+    def _update_actions(self):
+        """Apply is live only for a valid, changed, online curve."""
+        online = bool(self.win.online)
+        valid = self._check_valid()
+        dirty = self.unsaved
+        can = online and dirty and valid and self.curve_ok
+        if not self.curve_ok:
+            tip = "this laptop has no model definition for fan curves"
+        elif not online:
+            tip = "the daemon is offline, so nothing can be written"
+        elif not dirty:
+            tip = "no changes; edit the curve or a spin box first"
+        elif not valid:
+            tip = "the curve is not valid yet"
+        else:
+            tip = "Write this curve into the embedded controller"
+        self.pending.sync(online=online, can_apply=can,
+                          can_revert=online and dirty and self.curve_ok,
+                          tip=tip,
+                          state=("unsaved changes"
+                                 if dirty and self.curve_ok else ""),
+                          idle_tip="no changes; edit the curve first")
+        self.factory_btn.setEnabled(
+            self.curve_ok and self.canvas.ghost is not None)
+
+    def _apply(self):
+        st = self.state
+        if not self.curve_ok or not st or not self._check_valid():
+            return
+        self.win.send({"cmd": "curve", "which": self.which,
+                       "temps": st["temps"], "speeds": st["speeds"]})
+
+    def _revert(self):
+        """Drop the pending edit and re-adopt what the EC holds."""
+        if self._ec_curve:
+            self._adopt(self._ec_curve)
+        self.unsaved = False
+        self._update_actions()
+
+    def _load_factory(self):
+        g = self.canvas.ghost
+        if not g:
+            return
+        self._adopt(g)
+        self.unsaved = True
+        self._update_actions()
+
+    def _preset(self, name: str):
+        self._adopt(CURVE_PRESETS[name])
+        self.unsaved = True
+        self._update_actions()
+
+    def set_readonly(self):
+        """No model file: nothing here can be trusted without the model's
+        registers, so the whole editor goes read-only."""
+        self.canvas.setEnabled(False)
+        for sp in self.spins_t + self.spins_s:
+            sp.setEnabled(False)
+        for b in [self.pending.apply_btn, self.pending.revert_btn,
+                  self.factory_btn] + list(self.preset_btns.values()):
+            b.setEnabled(False)
+
+    # -- from the daemon ----------------------------------------------------
+
+    def refresh(self, st: dict, online: bool, factory_curve=None):
+        if factory_curve and self.canvas.ghost is None:
+            self.canvas.ghost = factory_curve
+            self.canvas.update()
+        live = st.get(self.which, {})
+        self.canvas.set_live((live.get("temp"), live.get("fan_pct")))
+        got = (st.get("curve") or {}).get(self.which)
+        if got:
+            self._ec_curve = {"temps": list(got["temps"]),
+                              "speeds": list(got["speeds"])}
+            if self.unsaved:
+                # The editor holds a change the EC has not got yet.  We
+                # may only clear the flag when the EC now *agrees*: that
+                # is the read-back confirming the write.
+                if self._same(self.state, got):
+                    self.unsaved = False
+            elif not self._same(self.state, got):
+                # No unsaved change: follow the EC (first load, a profile
+                # apply, a re-apply, or another client moving it).
+                self._adopt(got)
+        self._update_actions()
 
 
 FREQ_STEP_KHZ = 100_000            # one slider notch is 100 MHz
@@ -2428,31 +2938,28 @@ PLANE_NOTES = {
 }
 
 
-class CpuFreqTab(QWidget):
+class FreqCard(Card):
     """The all-cores max frequency knob, plus the user's four quick slots.
 
-    Reads are world-readable sysfs, so the page works with the daemon down
-    (degraded: the numbers stay live, Apply refuses).  The quick slots hold
-    whole-GHz-setpoints the user chose once, like the four setfreq scripts
-    this replaces; they are per-user preferences in QSettings, because they
-    tune this user's laptop, not the machine's EC.
+    Reads are world-readable sysfs, so the card works with the daemon down
+    (degraded: the numbers stay live, Apply refuses).  The quick slots
+    hold whole-GHz setpoints the user chose once, like the four setfreq
+    scripts this replaces; they are per-user preferences in QSettings,
+    because they tune this user's laptop, not the machine's EC.
     """
 
     def __init__(self, win, parent=None):
-        super().__init__(parent)
-        self.setObjectName("Page")
+        super().__init__("CPU frequency limit", parent)
         self.win = win
         self._applied: int | None = None     # the hardware's own max, kHz
         self._loaded = False
         self._scale_range = None             # endpoints, rebuilt on change
-        lay = page_layout(self)
 
-        card = Card("Maximum frequency")
         self.rows = {}
         for label in ("limit at", "running now", "hardware range",
                       "turbo boost"):
-            row, v = kv_row(label, card, selectable=True)
-            card.box.addLayout(row)
+            row, v = kv_row(label, self, selectable=True)
+            self.box.addLayout(row)
             self.rows[label] = v
 
         self.slider = QSlider(Qt.Horizontal)
@@ -2465,33 +2972,18 @@ class CpuFreqTab(QWidget):
             "you press Apply.")
         self.slider.valueChanged.connect(self._pending_changed)
         self._scale = QHBoxLayout()
-        card.box.addWidget(self.slider)
-        card.box.addLayout(self._scale)
+        self.box.addWidget(self.slider)
+        self.box.addLayout(self._scale)
 
-        row = QHBoxLayout()
-        row.setSpacing(SPACE)
-        self.apply_btn = QPushButton("Apply")
-        self.apply_btn.setProperty("primary", True)
-        self.apply_btn.setToolTip(
-            "Write the chosen maximum to every core; it resets at reboot")
-        self.apply_btn.clicked.connect(self._apply)
-        self.revert_btn = QPushButton("Revert")
-        self.revert_btn.setToolTip("Discard the pending change")
-        self.revert_btn.clicked.connect(self._revert)
-        row.addStretch(1)
-        row.addWidget(self.revert_btn)
-        row.addWidget(self.apply_btn)
-        card.box.addLayout(row)
+        self.pending = PendingBar()
+        self.pending.apply_btn.clicked.connect(self._apply)
+        self.pending.revert_btn.clicked.connect(self._revert)
+        self.apply_btn = self.pending.apply_btn
+        self.revert_btn = self.pending.revert_btn
+        self.pending_label = self.pending.pending
+        self.box.addWidget(self.pending)
 
-        self.pending_label = QLabel("")
-        self.pending_label.setWordWrap(True)
-        self.pending_label.setFont(ui_font(TYPE_BODY, bold=True))
-        self.pending_label.setVisible(False)
-        card.box.addWidget(self.pending_label)
-
-        lay.addWidget(card)
-
-        slots = Card("Quick slots")
+        self.box.addWidget(field_label("Quick slots"))
         self.slot_btns = {}
         self.slot_store_btns = {}
         self.slot_clear_btns = {}
@@ -2519,17 +3011,16 @@ class CpuFreqTab(QWidget):
             self.slot_btns[i] = b
             self.slot_store_btns[i] = store
             self.slot_clear_btns[i] = clear
-        slots.box.addLayout(grid)
-        lay.addWidget(slots)
-        lay.addStretch(1)
+        self.box.addLayout(grid)
+
         self._sync_slots()
         self._sync_pending()
 
     # -- facts ---------------------------------------------------------------
 
     def _facts(self, st: dict) -> dict:
-        # The status payload has it when the daemon is up, and the exact same
-        # numbers are world-readable, so offline still shows them.
+        # The status payload has it when the daemon is up, and the exact
+        # same numbers are world-readable, so offline still shows them.
         f = st.get("freq") if st and isinstance(st, dict) else None
         if f:
             return f
@@ -2561,25 +3052,17 @@ class CpuFreqTab(QWidget):
     def _sync_pending(self):
         dirty = self._dirty()
         online = bool(self.win.online)
-        self.apply_btn.setEnabled(online and dirty)
-        self.revert_btn.setEnabled(online and dirty)
-        self.apply_btn.setText(
-            f"Apply {core.khz_to_ghz(self.slider.value() * FREQ_STEP_KHZ)}"
-            " GHz" if dirty else "Apply")
-        self.apply_btn.setToolTip(
-            "Write the maximum to every core" if (online and dirty)
-            else "Nothing pending" if online
-            else "The daemon is not running, so nothing can be written")
-        if dirty:
-            now = (f"{core.khz_to_ghz(self._applied)} GHz applied"
-                   if self._applied is not None else "no reading yet")
-            self.pending_label.setText(
-                f"{now} · "
-                f"{core.khz_to_ghz(self.slider.value() * FREQ_STEP_KHZ)} GHz "
-                "pending")
-            self.pending_label.setVisible(True)
-        else:
-            self.pending_label.setVisible(False)
+        val = core.khz_to_ghz(self.slider.value() * FREQ_STEP_KHZ)
+        now = (f"{core.khz_to_ghz(self._applied)} GHz applied"
+               if self._applied is not None else "no reading yet")
+        self.pending.sync(
+            online=online, can_apply=dirty, can_revert=dirty,
+            apply_what=f"{val} GHz" if dirty else "",
+            tip=f"Write {val} GHz to every core; it resets at reboot",
+            state=(f"{now} · {val} GHz pending" if dirty else
+                   (f"{val} GHz applied, no pending change"
+                    if self._loaded else "")),
+            state_colour=THEME["accent"] if dirty else muted_color(self))
 
     # -- the four slots ------------------------------------------------------
 
@@ -2644,8 +3127,7 @@ class CpuFreqTab(QWidget):
         self._sync_slots()
         self.win.flash(f"slot {i + 1} cleared")
 
-    def refresh(self, st: dict):
-        online = bool(self.win.online)
+    def refresh(self, st: dict, online: bool):
         f = self._facts(st)
         if not f.get("present"):
             self.rows["limit at"].setText("unavailable")
@@ -2654,8 +3136,8 @@ class CpuFreqTab(QWidget):
             self.rows["turbo boost"].setText("-")
             self.rows["turbo boost"].setStyleSheet("")
             self.slider.setEnabled(False)
-            self.apply_btn.setEnabled(False)
-            self.revert_btn.setEnabled(False)
+            self.pending.sync(online=online, can_apply=False,
+                              can_revert=False)
             return
         lo = f.get("cpuinfo_min_khz") or 0
         hi = f.get("cpuinfo_max_khz") or 0
@@ -2666,7 +3148,7 @@ class CpuFreqTab(QWidget):
             cur = f.get("max_khz")
             with QSignalBlockerSafe(self.slider):
                 self.slider.setRange(max(lo // FREQ_STEP_KHZ, 4),
-                                      hi // FREQ_STEP_KHZ)
+                                     hi // FREQ_STEP_KHZ)
                 if cur:
                     self.slider.setValue(cur // FREQ_STEP_KHZ)
             self._applied = cur
@@ -2721,7 +3203,7 @@ class CpuFreqTab(QWidget):
                     (f"{core.khz_to_ghz(hi)} GHz", Qt.AlignRight)):
                 s = QLabel(text)
                 s.setFont(ui_font(TYPE_MICRO))
-                s.setStyleSheet(f"color:{muted_color(self)}")
+                s.setStyleSheet(f"color:{muted_color(s)}")
                 s.setAlignment(align | Qt.AlignVCenter)
                 self._scale.addWidget(s, 1)
         self.slider.setEnabled(True)
@@ -2729,37 +3211,34 @@ class CpuFreqTab(QWidget):
         self._sync_slots()
 
 
-class UndervoltTab(QWidget):
-    """Intel voltage offsets: the OC mailbox, with every guard the page can hold.
+class UndervoltCard(Card):
+    """Intel voltage offsets: the OC mailbox, with every guard the card
+    can hold.
 
-    The design rule is volatility.  The offsets vanish at reboot and suspend
-    (that is the CPU, not us), so the *only* persistence is the optional
-    "startup set", and the page says in plain words that a freeze is
-    recovered by a reboot.  All five planes are shown because that is what
-    ThrottleStop shows, with the two that matter front and centre.
+    The design rule is volatility.  The offsets vanish at reboot and
+    suspend (that is the CPU, not us), so the *only* persistence is the
+    optional "startup set", and the card says in plain words that a
+    freeze is recovered by a reboot.  All five planes are shown because
+    that is what ThrottleStop shows, with the two that matter front and
+    centre.
     """
 
     def __init__(self, win, parent=None):
-        super().__init__(parent)
-        self.setObjectName("Page")
+        super().__init__("CPU undervolt", parent)
         self.win = win
         self._applied: dict = {}          # what the CPU holds, from the MSR
         self._allowed = None              # config AllowUndervolt, from status
-        lay = page_layout(self)
 
-        self.notice = QLabel()
-        self.notice.setWordWrap(True)
-        self.notice.setStyleSheet(notice_style(COL_WARM, COL_WARM))
+        self.notice = Notice(sev="warn")
         self._base_notice = (
             "Needs a BIOS unlock: in the Advanced / OC menu, disable "
             "Overclocking Lock, CFG Lock and Undervolt Protection, or the "
             "CPU ignores every offset.  Offsets clear at reboot and "
             "suspend; a too-deep one freezes the machine, so start shallow "
             "(about -50 mV).")
-        self.notice.setText(self._base_notice)
-        lay.addWidget(self.notice)
+        self.notice.set_note(self._base_notice, "warn")
+        self.box.addWidget(self.notice)
 
-        card = Card("Voltage offsets")
         self.planes = {}
         for plane, _i in core.UV_PLANES:
             row = QHBoxLayout()
@@ -2778,37 +3257,31 @@ class UndervoltTab(QWidget):
             note = QLabel(PLANE_NOTES[plane])
             note.setWordWrap(True)
             note.setFont(ui_font(TYPE_MICRO))
-            note.setStyleSheet(f"color:{muted_color(self)}")
+            note.setStyleSheet(f"color:{muted_color(note)}")
             row.addWidget(note, 1)
-            card.box.addLayout(row)
+            self.box.addLayout(row)
             self.planes[plane] = spin
 
-        row = QHBoxLayout()
-        row.setSpacing(SPACE)
-        row.addStretch(1)
         self.reset_btn = QPushButton("Reset all to 0")
-        self.reset_btn.setToolTip("Clear every offset (the same as a reboot "
-                                   "does)")
+        self.reset_btn.setToolTip("Clear every offset (the same as a "
+                                  "reboot does)")
         self.reset_btn.clicked.connect(self._reset)
-        self.apply_btn = QPushButton("Apply")
-        self.apply_btn.setProperty("primary", True)
-        self.apply_btn.setToolTip("Write the offsets to every voltage plane")
-        self.apply_btn.clicked.connect(self._apply)
-        row.addWidget(self.reset_btn)
-        row.addWidget(self.apply_btn)
-        card.box.addLayout(row)
+        self.pending = PendingBar(extra=self.reset_btn)
+        self.pending.apply_btn.clicked.connect(self._apply)
+        self.pending.revert_btn.clicked.connect(self._revert)
+        self.pending.revert_btn.setToolTip(
+            "Put the editor back to what the CPU holds; no write")
+        self.apply_btn = self.pending.apply_btn
+        self.revert_btn = self.pending.revert_btn
+        self.pending_label = self.pending.pending
+        self.box.addWidget(self.pending)
 
-        self.pending_label = QLabel("")
-        self.pending_label.setWordWrap(True)
-        self.pending_label.setFont(ui_font(TYPE_BODY, bold=True))
-        card.box.addWidget(self.pending_label)
-        lay.addWidget(card)
-
-        start = Card("Apply at app start")
-        self.startup_label = QLabel("")
-        self.startup_label.setWordWrap(True)
-        self.startup_label.setFont(ui_font(TYPE_BODY))
-        start.box.addWidget(self.startup_label)
+        # The startup set: the one allowed persistence, QSettings, never
+        # the daemon's config (the daemon never persists offsets; that is
+        # the safety net, not an oversight).
+        self.box.addWidget(field_label("Startup set"))
+        self.startup_label = hint_label("")
+        self.box.addWidget(self.startup_label)
         row = QHBoxLayout()
         row.setSpacing(SPACE)
         self.startup_save = QPushButton("Save current as the startup set")
@@ -2820,9 +3293,7 @@ class UndervoltTab(QWidget):
         row.addWidget(self.startup_save)
         row.addWidget(self.startup_del)
         row.addStretch(1)
-        start.box.addLayout(row)
-        lay.addWidget(start)
-        lay.addStretch(1)
+        self.box.addLayout(row)
         self._sync_startup()
 
     # -- startup set (QSettings; the daemon never persists offsets) --------
@@ -2869,7 +3340,7 @@ class UndervoltTab(QWidget):
         self._sync_startup()
         self.win.flash("startup set removed", ok=True)
 
-    # -- apply / reset --------------------------------------------------------
+    # -- apply / reset / revert ---------------------------------------------
 
     def _collect(self) -> dict:
         return {p: s.value() for p, s in self.planes.items()}
@@ -2907,10 +3378,17 @@ class UndervoltTab(QWidget):
             self.win.send({"cmd": "undervolt", "action": "reset"},
                           tag="undervolt")
 
-    # -- refresh ---------------------------------------------------------------
+    def _revert(self):
+        """Put the editor back to the CPU's own values; no write."""
+        for plane, spin in self.planes.items():
+            mv = self._applied.get(plane)
+            with QSignalBlockerSafe(spin):
+                if mv is not None:
+                    spin.setValue(max(core.UV_MIN_MV, mv))
 
-    def refresh(self, st: dict):
-        online = bool(self.win.online)
+    # -- refresh ------------------------------------------------------------
+
+    def refresh(self, st: dict, online: bool):
         uv = st.get("undervolt") or {}
         cfg = (st.get("config") or {})
         allowed = bool(cfg.get("AllowUndervolt"))
@@ -2926,375 +3404,157 @@ class UndervoltTab(QWidget):
         writable = online and allowed and planes is not None
         for plane, spin in self.planes.items():
             spin.setEnabled(writable)
-        self.apply_btn.setEnabled(writable)
-        self.reset_btn.setEnabled(writable)
-        self.startup_save.setEnabled(writable)
 
         if not online:
             note = ("the daemon is offline, so nothing can be written; the "
                     "CPU's own offsets are not readable without root")
-            style = notice_style(muted_color(self))
+            sev = "info"
         elif uv.get("msr_present") is False:
             note = ("✗ this kernel has no /dev/cpu/*/msr devices, so the "
                     "voltage mailbox is unreachable (load the msr module)")
-            style = notice_style(COL_CRIT, COL_CRIT)
+            sev = "crit"
         elif not allowed:
             note = ("undervolting is disabled in this machine's config; set "
                     "“AllowUndervolt”: true in "
                     f"{core.config_path()} and restart msi-controld to "
                     "write offsets")
-            style = notice_style(muted_color(self))
+            sev = "info"
         else:
             note = ""
-            style = ""
-        # The BIOS warning is permanent: it is the page's safety caution, and
-        # the status note below augments it with why a control is dead.
-        self.notice.setText(self._base_notice + ("\n\n" + note if note else ""))
-        self.notice.setStyleSheet(style if note
-                                  else notice_style(COL_WARM, COL_WARM))
+            sev = "warn"
+        # The BIOS warning is permanent: it is the card's safety caution,
+        # and the status note augments it with why a control is dead.
+        self.notice.set_note(self._base_notice + ("\n\n" + note if note
+                                                  else ""),
+                             sev if note else "warn")
+
         # pending vs applied, one honest line
+        dirty = bool(planes) and any(
+            self.planes[p].value() != self._applied.get(p)
+            for p in self.planes)
         if self._applied:
             ap = ", ".join(f"{p} {v} mV"
                            for p, v in self._applied.items() if v)
-            self.pending_label.setText(
-                "applied: " + (ap or "all 0 mV"))
+            state = "applied: " + (ap or "all 0 mV")
         else:
-            self.pending_label.setText("")
+            state = ""
+        self.pending.sync(online=online, can_apply=writable,
+                          can_revert=writable and dirty,
+                          tip="Write the offsets to every voltage plane",
+                          state=state,
+                          state_colour=muted_color(self),
+                          idle_tip="nothing to write: see the note above")
+        self.reset_btn.setEnabled(writable)
+        self.startup_save.setEnabled(writable)
         self._sync_startup()
 
 
-class FansTab(QWidget):
-    """Fan mode + the two editable curves.
+class PerformanceTab(QWidget):
+    """Everything "make it fast or quiet": the shift mode, Cooler Boost,
+    the fan mode and both editable curves, plus the CPU's own frequency
+    limit and undervolting as advanced cards.
 
-    The curves carry **unsaved-change tracking**.  Without it the 1.5 s poll
-    re-adopted the EC's curve on every refresh and silently reverted whatever
-    the user had just dragged; the edit vanished mid-thought, and the Apply
-    button then applied the EC's own value back to the EC.  A refresh may now
-    only replace the editor when the editor holds no unsaved change, and the
-    pending state clears by itself the moment the EC agrees (i.e. the write
-    landed).  Nothing is written optimistically: the EC read-back is still the
-    only thing that clears the flag.
-    """
+    One page per decision rather than one per kernel interface: a person
+    deciding "quieter, please" should not have to know that the shift
+    mode lives in the EC, the fan curve in other EC registers, the
+    frequency ceiling in cpufreq sysfs and the voltage offsets in an MSR
+    mailbox.  The two advanced cards are personal preference (they tune
+    the CPU rather than the MSI EC), so they can be hidden from Settings
+    and come back the moment the checkbox changes."""
 
     def __init__(self, win, parent=None):
         super().__init__(parent)
         self.setObjectName("Page")
         self.win = win
-        # Fan curves need this model's EC registers; without a model file they
-        # are simply unknown, so the editor is refused rather than allowed to
-        # write a guessed address.  Read once; the model cannot change while
-        # the process lives.
-        self.curve_ok = core.feature("fan_curve")
         lay = page_layout(self)
 
-        self.curve_notice = QLabel("")
-        self.curve_notice.setWordWrap(True)
-        self.curve_notice.setVisible(False)
-        if not self.curve_ok:
-            self.curve_notice.setText(
+        # The model-missing caveat sits at the top of the page, where the
+        # curve editor is: fan *mode* below stays live either way, because
+        # that is a sysfs attribute the driver exposes on every machine
+        # it binds to.
+        self.curve_notice = Notice()
+        if not core.feature("fan_curve"):
+            self.curve_notice.set_note(
                 "This laptop has no model definition yet, so its fan-curve "
                 "registers are unknown; the curve editor is read-only.  Fan "
                 "mode, cooler boost and the charge limit still work, because "
                 "the msi-ec driver provides those directly.  Run "
                 "`msi-control detect` and see CONTRIBUTING.md → “Adding your "
-                "model” to enable curves.")
-            self.curve_notice.setStyleSheet(notice_style(COL_HOT, COL_HOT))
-            self.curve_notice.setVisible(True)
+                "model” to enable curves.", "warn")
         lay.addWidget(self.curve_notice)
 
-        mode = Card("Fan mode")
-        row = QHBoxLayout()
-        row.setSpacing(SPACE)
-        self.mode_btns = QButtonGroup(self)
-        self.mode_btns.setExclusive(True)
-        self.modes = {}
-        for name in ("auto", "silent", "advanced"):
-            b = QPushButton(name.capitalize())
-            b.setCheckable(True)
-            mark_checked(b)
-            b.clicked.connect(lambda _=False, n=name: self.win.set_key("fan", n))
-            self.mode_btns.addButton(b)
-            self.modes[name] = b
-            row.addWidget(b, 1)
-        self.mode_now = QLabel("")
-        self.mode_now.setFont(ui_font(TYPE_BODY))
-        self.mode_now.setStyleSheet(f"color:{muted_color(self)}")
-        row.addSpacing(SPACE)
-        row.addWidget(self.mode_now, 0)
-        mode.box.addLayout(row)
-        lay.addWidget(mode)
+        # Both two-card rows are PairLayouts, not QHBoxLayouts: the shift
+        # and fan-mode cards are just wide enough to miss by a few pixels
+        # at half a panel, and the two curve cards miss by a third of the
+        # page.  A pair stacks when its two cards cannot both fit, so the
+        # page never grows a horizontal scrollbar (see check_half_width).
+        top = PairLayout()
+        self.top_row = top
+        self.shift = ShiftCard(win)
+        self.fanmode = FanModeCard(win)
+        top.addWidget(self.shift)
+        top.addWidget(self.fanmode)
+        lay.addLayout(top)
 
-        self.canvases = {}
-        self.spin_temps = {}
-        self.spin_speeds = {}
-        self.apply_btns = {}
-        self.reset_btns = {}
-        self.pending_labels = {}
-        self.curve_state = {"cpu": None, "gpu": None}
-        self._unsaved = {"cpu": False, "gpu": False}
+        self.boost = BoostCard(win)
+        lay.addWidget(self.boost)
 
-        grids = QHBoxLayout()
-        grids.setSpacing(PAGE_GAP)
+        curves = PairLayout()
+        self.curve_row = curves
+        self.curves = {}
         for which in ("cpu", "gpu"):
-            card = Card(f"{which.upper()} fan curve")
-            canvas = CurveCanvas(which)
-            canvas.changed.connect(lambda w=which: self._canvas_changed(w))
-            self.canvases[which] = canvas
-            card.box.addWidget(canvas)
+            card = FanCurveCard(which, win)
+            self.curves[which] = card
+            curves.addWidget(card)
+            if not core.feature("fan_curve"):
+                card.set_readonly()
+        lay.addLayout(curves)
 
-            trow = QGridLayout()
-            trow.setHorizontalSpacing(4)
-            trow.setVerticalSpacing(3)
-            self.spin_temps[which] = []
-            self.spin_speeds[which] = []
-            for i in range(core.N_TEMPS):
-                lab = QLabel(f"T{i + 1}")
-                lab.setAlignment(Qt.AlignCenter)
-                lab.setFont(ui_font(TYPE_MICRO))
-                lab.setStyleSheet(f"color:{muted_color(self)}")
-                sp = QSpinBox()
-                sp.setRange(core.TEMP_MIN, core.TEMP_MAX)
-                sp.setSuffix("°")
-                sp.setFixedWidth(52)
-                sp.setAccessibleName(f"{which.upper()} threshold {i + 1}")
-                sp.valueChanged.connect(
-                    lambda _v, w=which, kind="t": self._spin_changed(w, kind))
-                self.spin_temps[which].append(sp)
-                trow.addWidget(lab, 0, i)
-                trow.addWidget(sp, 1, i)
-            for i in range(core.N_SPEEDS):
-                lab = QLabel(f"S{i}")
-                lab.setAlignment(Qt.AlignCenter)
-                lab.setFont(ui_font(TYPE_MICRO))
-                lab.setStyleSheet(f"color:{muted_color(self)}")
-                sp = QSpinBox()
-                sp.setRange(core.SPEED_MIN, core.SPEED_MAX)
-                sp.setSuffix("%")
-                sp.setFixedWidth(48)
-                sp.setAccessibleName(f"{which.upper()} speed {i}")
-                sp.valueChanged.connect(
-                    lambda _v, w=which, kind="s": self._spin_changed(w, kind))
-                self.spin_speeds[which].append(sp)
-                trow.addWidget(lab, 2, i)
-                trow.addWidget(sp, 3, i)
-            card.box.addLayout(trow)
-
-            brow = QHBoxLayout()
-            brow.setSpacing(SPACE)
-            apply_btn = QPushButton(f"Apply {which.upper()} curve")
-            apply_btn.setProperty("primary", True)
-            apply_btn.setToolTip(
-                "Write this curve into the embedded controller")
-            apply_btn.clicked.connect(lambda _=False, w=which: self._apply(w))
-            reset_btn = QPushButton("Load factory")
-            reset_btn.setToolTip("Load the original firmware curve into the "
-                                 "editor (nothing is written until you Apply)")
-            reset_btn.clicked.connect(lambda _=False, w=which: self._load_ghost(w))
-            pending = QLabel("unsaved changes")
-            pending.setVisible(False)
-            pending.setFont(ui_font(TYPE_CAPTION, bold=True))
-            pending.setStyleSheet(f"color:{COL_HOT}")
-            self.apply_btns[which] = apply_btn
-            self.reset_btns[which] = reset_btn
-            self.pending_labels[which] = pending
-            # One warning label per canvas, stored directly; the old code
-            # kept a shared self.warn that ended up pointing at whichever
-            # fan was built last.
-            warn = QLabel("")
-            warn.setWordWrap(True)
-            warn.setVisible(False)
-            setattr(self, f"warn_{which}", warn)
-            brow.addWidget(apply_btn)
-            brow.addWidget(reset_btn)
-            brow.addSpacing(SPACE // 2)
-            brow.addWidget(pending)
-            brow.addStretch(1)
-            card.box.addLayout(brow)
-            card.box.addWidget(warn)
-            grids.addWidget(card)
-        lay.addLayout(grids)
-
-        if not self.curve_ok:
-            # Nothing here can be trusted without the model's registers, so
-            # the whole editor goes read-only.  Fan *mode* above stays live:
-            # that is a sysfs attribute the driver exposes on every machine
-            # it binds to.
-            for which in ("cpu", "gpu"):
-                self.canvases[which].setEnabled(False)
-                for sp in self.spin_temps[which] + self.spin_speeds[which]:
-                    sp.setEnabled(False)
-                self.apply_btns[which].setEnabled(False)
-                self.reset_btns[which].setEnabled(False)
-
+        self.freq = FreqCard(win)
+        self.uv = UndervoltCard(win)
+        lay.addWidget(self.freq)
+        lay.addWidget(self.uv)
         lay.addStretch(1)
 
-        self._syncing = False
-
-    # -- editing ------------------------------------------------------------
-
-    def _canvas_changed(self, which: str):
-        if self._syncing:
-            return
-        st = self.curve_state[which]
-        if not st:
-            return
-        st["temps"] = list(self.canvases[which].temps)
-        st["speeds"] = list(self.canvases[which].speeds)
-        self._unsaved[which] = True
-        self._sync_spins(which)
-        self._update_actions(which)
-
-    def _spin_changed(self, which: str, kind: str):
-        if self._syncing:
-            return
-        st = self.curve_state[which]
-        if not st:
-            return
-        if kind == "t":
-            st["temps"] = [sp.value() for sp in self.spin_temps[which]]
-        else:
-            st["speeds"] = [sp.value() for sp in self.spin_speeds[which]]
-        self._unsaved[which] = True
-        self.canvases[which].set_curve(st["temps"], st["speeds"])
-        self._update_actions(which)
-
-    def _sync_spins(self, which: str):
-        st = self.curve_state[which]
-        if not st:
-            return
-        self._syncing = True
-        try:
-            for sp, v in zip(self.spin_temps[which], st["temps"]):
-                sp.blockSignals(True)
-                sp.setValue(v)
-                sp.blockSignals(False)
-            for sp, v in zip(self.spin_speeds[which], st["speeds"]):
-                sp.blockSignals(True)
-                sp.setValue(v)
-                sp.blockSignals(False)
-        finally:
-            self._syncing = False
-
-    @staticmethod
-    def _same_curve(a, b) -> bool:
-        return bool(a) and bool(b) and a.get("temps") == b.get("temps") \
-            and a.get("speeds") == b.get("speeds")
-
-    def _check_valid(self, which: str) -> bool:
-        st = self.curve_state[which] or {}
-        warn = getattr(self, f"warn_{which}")
-        try:
-            core.check_curve(st.get("temps"), st.get("speeds"))
-        except core.ValidationError as e:
-            # Visible as well as coloured: colour alone fails for a
-            # meaningful share of users, and an invisible warning is no
-            # warning at all.  Text colour is derived from the badge
-            # background rather than assumed white.
-            warn.setText(f"✗ {e}: Apply is disabled until this is fixed")
-            warn.setStyleSheet(notice_style(COL_CRIT, COL_CRIT))
-            warn.setVisible(True)
-            return False
-        warn.setText("")
-        warn.setVisible(False)
-        return True
-
-    def _update_actions(self, which: str):
-        """Apply is live only for a valid, changed, online curve."""
-        valid = self._check_valid(which)
-        dirty = self._unsaved[which]
-        online = bool(self.win.online)
-        btn = self.apply_btns[which]
-        btn.setEnabled(online and dirty and valid and self.curve_ok)
-        if not self.curve_ok:
-            btn.setToolTip("this laptop has no model definition for fan "
-                           "curves")
-        elif not online:
-            btn.setToolTip("the daemon is offline, so nothing can be written")
-        elif not dirty:
-            btn.setToolTip("no changes; edit the curve or a spin box first")
-        elif not valid:
-            btn.setToolTip("the curve is not valid yet")
-        else:
-            btn.setToolTip("Write this curve into the embedded controller")
-        self.reset_btns[which].setEnabled(
-            self.curve_ok and self.canvases[which].ghost is not None)
-        self.pending_labels[which].setVisible(dirty)
-
-    def _apply(self, which: str):
-        st = self.curve_state[which]
-        if not self.curve_ok or not st or not self._check_valid(which):
-            return
-        self.win.send({"cmd": "curve", "which": which,
-                       "temps": st["temps"], "speeds": st["speeds"]})
-
-    def _load_ghost(self, which: str):
-        g = self.canvases[which].ghost
-        if not g:
-            return
-        st = self.curve_state.setdefault(which, {})
-        st["temps"] = list(g["temps"])
-        st["speeds"] = list(g["speeds"])
-        self._unsaved[which] = True
-        self.canvases[which].set_curve(st["temps"], st["speeds"])
-        self._sync_spins(which)
-        self._update_actions(which)
-
-    # -- from the daemon ----------------------------------------------------
+    def set_card_visible(self, key: str, visible: bool) -> None:
+        """The advanced-cards gate (keys: freq, undervolt)."""
+        card = {"freq": self.freq, "undervolt": self.uv}.get(key)
+        if card is not None:
+            card.setVisible(bool(visible))
 
     def refresh_factory(self):
-        """The daemon answered with the factory profile body: use its curves
-        as the ghost drawn under the editable ones."""
+        """The daemon answered with the factory profile body: use its
+        curves as the ghost drawn under the editable ones."""
         body = self.win.profile_cache.get("factory") or {}
         ghost = body.get("curve") or {}
-        for which in ("cpu", "gpu"):
+        for which, card in self.curves.items():
             g = ghost.get(which)
-            if g:
-                self.canvases[which].ghost = g
-                self.canvases[which].update()
+            if g and card.canvas.ghost is None:
+                card.canvas.ghost = g
+                card.canvas.update()
 
     def refresh(self, st: dict):
-        cur = st.get("fan", {}).get("current")
-        for name, b in self.modes.items():
-            b.setEnabled(bool(self.win.online))
-            with QSignalBlockerSafe(b):
-                b.setChecked(name == cur)
-        self.mode_now.setText(f"current: {cur}" if cur else "")
-
+        online = bool(self.win.online)
+        self.shift.refresh(st, online)
+        self.fanmode.refresh(st, online)
+        self.boost.refresh(st, online)
         factory = None
         saved = (st.get("profiles") or {}).get("saved") or []
         if "factory" in saved:
             factory = self.win.profile_cache.get("factory")
-
-        curves = st.get("curve") or {}
-        for which in ("cpu", "gpu"):
-            live = st.get(which, {})
-            self.canvases[which].set_live(
-                (live.get("temp"), live.get("fan_pct")))
-            if self.canvases[which].ghost is None and factory:
-                g = (factory.get("curve") or {}).get(which)
-                if g:
-                    self.canvases[which].ghost = g
-                    self.canvases[which].update()
-            got = curves.get(which)
-            if got:
-                if self._unsaved[which]:
-                    # The editor holds a change the EC has not got yet.  We
-                    # may only clear the flag when the EC now *agrees*: that
-                    # is the read-back confirming the write.
-                    if self._same_curve(self.curve_state[which], got):
-                        self._unsaved[which] = False
-                elif not self._same_curve(self.curve_state[which], got):
-                    # No unsaved change: follow the EC (first load, a profile
-                    # apply, a re-apply, or another client moving it).
-                    self.curve_state[which] = {"temps": list(got["temps"]),
-                                               "speeds": list(got["speeds"])}
-                    self._sync_spins(which)
-                    self.canvases[which].set_curve(got["temps"], got["speeds"])
-            self._update_actions(which)
+        fcurve = (factory or {}).get("curve") or {}
+        for which, card in self.curves.items():
+            card.refresh(st, online, fcurve.get(which))
+        self.freq.refresh(st, online)
+        self.uv.refresh(st, online)
 
 
-class BatteryTab(QWidget):
-    """Charge limit.
+# --------------------------------------------------------------------------
+# the Power page: the charge limit, super battery, the battery's health
+# --------------------------------------------------------------------------
+
+class ChargeCard(Card):
+    """The charge limit: "stop charging at N%".
 
     The slider edits a *pending* value; nothing reaches the EC until
     Apply is pressed.  That distinction is spelled out on screen rather
@@ -3304,14 +3564,11 @@ class BatteryTab(QWidget):
     """
 
     def __init__(self, win, parent=None):
-        super().__init__(parent)
-        self.setObjectName("Page")
+        super().__init__("Charge limit", parent)
         self.win = win
         self._applied: int | None = None      # what the EC actually holds
         self._loaded = False                  # have we seen a status yet
-        lay = page_layout(self)
 
-        card = Card("Charge limit")
         self.label = QLabel("?")
         self.label.setFont(ui_font(TYPE_H1, bold=True))
         self.label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -3332,7 +3589,7 @@ class BatteryTab(QWidget):
                             ("100%", Qt.AlignRight)):
             s = QLabel(text)
             s.setFont(ui_font(TYPE_MICRO))
-            s.setStyleSheet(f"color:{muted_color(self)}")
+            s.setStyleSheet(f"color:{muted_color(s)}")
             s.setAlignment(align | Qt.AlignVCenter)
             scale.addWidget(s, 1)
 
@@ -3345,47 +3602,24 @@ class BatteryTab(QWidget):
             row.addWidget(b)
         row.addStretch(1)
 
-        # Apply is the whole point of this tab, so it is a real button with
-        # a real state: disabled when there is nothing to apply.
-        self.apply_btn = QPushButton("Apply")
-        self.apply_btn.setProperty("primary", True)
-        self.apply_btn.setToolTip(
-            "Write the selected limit to the battery; charging resumes "
-            "about 10% below it")
-        self.apply_btn.clicked.connect(self._apply)
-        self.revert_btn = QPushButton("Revert")
-        self.revert_btn.setToolTip("Discard the pending change")
-        self.revert_btn.clicked.connect(self._revert)
-        row.addWidget(self.revert_btn)
-        row.addWidget(self.apply_btn)
-
-        # "60% applied · 80% pending": the difference between the slider
-        # and the hardware, stated rather than guessed.
-        self.pending_label = QLabel("")
-        self.pending_label.setWordWrap(True)
-        self.pending_label.setFont(ui_font(TYPE_BODY, bold=True))
-        self.pending_label.setVisible(False)
+        self.pending = PendingBar()
+        self.pending.apply_btn.clicked.connect(self._apply)
+        self.pending.revert_btn.clicked.connect(self._revert)
+        self.apply_btn = self.pending.apply_btn
+        self.revert_btn = self.pending.revert_btn
+        self.pending_label = self.pending.pending
 
         self.detail = QLabel("")
         self.detail.setWordWrap(True)
         self.detail.setFont(ui_font(TYPE_BODY))
         self.detail.setStyleSheet(f"color:{muted_color(self)}")
 
-        card.box.addWidget(self.label)
-        card.box.addWidget(self.slider)
-        card.box.addLayout(scale)
-        card.box.addLayout(row)
-        card.box.addWidget(self.pending_label)
-        card.box.addWidget(self.detail)
-        lay.addWidget(card)
-
-        info = Card("Battery")
-        self.info = QLabel("?")
-        self.info.setWordWrap(True)
-        self.info.setFont(ui_font(TYPE_BODY))
-        info.box.addWidget(self.info)
-        lay.addWidget(info)
-        lay.addStretch(1)
+        self.box.addWidget(self.label)
+        self.box.addWidget(self.slider)
+        self.box.addLayout(scale)
+        self.box.addLayout(row)
+        self.box.addWidget(self.pending)
+        self.box.addWidget(self.detail)
         self._sync_pending()
 
     # -- pending vs applied -------------------------------------------------
@@ -3393,11 +3627,12 @@ class BatteryTab(QWidget):
     def _dirty(self) -> bool:
         """Is the slider showing something the EC is not holding?
 
-        An unreadable threshold (`_applied is None`) counts as *dirty*, not
-        as "nothing to do".  The driver returns -ENODATA when the charge byte
-        reads 0, which is this machine's genuine unset boot state, so the
-        old `is not None` guard left Apply permanently disabled on a fresh
-        boot, in precisely the situation where the limit most needs setting.
+        An unreadable threshold (`_applied is None`) counts as *dirty*,
+        not as "nothing to do".  The driver returns -ENODATA when the
+        charge byte reads 0, which is this machine's genuine unset boot
+        state, so the old `is not None` guard left Apply permanently
+        disabled on a fresh boot, in precisely the situation where the
+        limit most needs setting.
         """
         if not self._loaded:
             return False
@@ -3413,36 +3648,29 @@ class BatteryTab(QWidget):
         val = self.slider.value()
         dirty = self._dirty()
         online = bool(self.win.online)
-
-        self.apply_btn.setEnabled(online and dirty)
-        self.revert_btn.setEnabled(online and dirty)
         self.slider.setEnabled(online)
-        # Name the concrete value in the button: "Apply 80%" tells you what
-        # will happen, "Apply" leaves you checking the slider first.  With
-        # nothing pending it reads as the disabled state it is.
-        self.apply_btn.setText(f"Apply {val}%" if dirty else "Apply")
-        # The buttons must not be the only thing telling you it is unsafe to
-        # press Apply; say why when they are off.
-        self.apply_btn.setToolTip(
-            f"Write {val}% to the battery charge threshold" if (online and dirty)
-            else "Nothing pending; move the slider first" if online else
-            "The daemon is not running, so nothing can be written")
 
+        state, colour = "", THEME["accent"]
         if not self._loaded:
-            self.pending_label.setVisible(False)
+            state = ""
         elif self._applied is None:
-            self.pending_label.setText("The battery threshold is not readable")
-            self.pending_label.setStyleSheet(f"color:{COL_WARM}")
-            self.pending_label.setVisible(True)
+            state = "The battery threshold is not readable"
+            colour = COL_WARM
         elif dirty:
-            self.pending_label.setText(
-                f"{self._applied}% applied  ·  {val}% pending")
-            self.pending_label.setStyleSheet(f"color:{THEME['accent']}")
-            self.pending_label.setVisible(True)
+            state = f"{self._applied}% applied  ·  {val}% pending"
         else:
-            self.pending_label.setText(f"{val}% applied, no pending change")
-            self.pending_label.setStyleSheet(f"color:{muted_color(self)}")
-            self.pending_label.setVisible(True)
+            state = f"{val}% applied, no pending change"
+            colour = muted_color(self)
+        # Name the concrete value in the button: "Apply 80%" tells you
+        # what will happen, "Apply" leaves you checking the slider first.
+        # With nothing pending it reads as the disabled state it is.
+        self.pending.sync(online=online, can_apply=dirty, can_revert=dirty,
+                          apply_what=f"{val}%" if dirty else "",
+                          tip=f"Write {val}% to the battery charge "
+                              "threshold; charging resumes about 10% "
+                              "below it",
+                          state=state, state_colour=colour,
+                          idle_tip="Nothing pending; move the slider first")
 
     # -- actions -------------------------------------------------------------
 
@@ -3455,9 +3683,10 @@ class BatteryTab(QWidget):
 
     def _revert(self):
         # Reset to whatever the EC is holding; if the threshold is not
-        # readable there is nothing to go back to, so fall back to the same
-        # value refresh() adopts rather than leaving a dead button.
-        target = self._applied if self._applied is not None else core.CHARGE_MAX
+        # readable there is nothing to go back to, so fall back to the
+        # same value refresh() adopts rather than leaving a dead button.
+        target = self._applied if self._applied is not None \
+            else core.CHARGE_MAX
         with QSignalBlockerSafe(self.slider):
             self.slider.setValue(target)
         self._sync_pending()
@@ -3494,8 +3723,22 @@ class BatteryTab(QWidget):
         start = bat.get("charge_start")
         self.detail.setText(f"recharges from {start}%"
                             if start is not None else "")
-        self.info.setText(self._battery_line(bat))
         self._sync_pending()
+
+
+class BatteryInfoCard(Card):
+    """The battery's own facts: charge, state, health, cycles."""
+
+    def __init__(self, win, parent=None):
+        super().__init__("Battery", parent)
+        self.win = win
+        self.info = QLabel("?")
+        self.info.setWordWrap(True)
+        self.info.setFont(ui_font(TYPE_BODY))
+        self.box.addWidget(self.info)
+
+    def refresh(self, st: dict):
+        self.info.setText(self._battery_line(st.get("battery") or {}))
 
     @staticmethod
     def _battery_line(bat: dict) -> str:
@@ -3513,6 +3756,410 @@ class BatteryTab(QWidget):
             bits.append(f"{bat['cycle_count']} cycles")
         return " · ".join(bits) or "no battery data"
 
+
+class SuperBatteryCard(Card):
+    """MSI's lowest-power mode, on the firmwares that have it.
+
+    A sysfs attribute the driver creates only on firmware that supports
+    it, so the control is offered exactly when the attribute exists, the
+    same rule every other device toggle follows.
+    """
+
+    def __init__(self, win, parent=None):
+        super().__init__("Super battery", parent)
+        self.win = win
+        row = QHBoxLayout()
+        row.setSpacing(SPACE)
+        kv, self.val = kv_row("state", self)
+        row.addLayout(kv)
+        self.ctrl = SegmentedControl([
+            ("on", "On",
+             "MSI's lowest-power mode; only some firmwares have it"),
+            ("off", "Off",
+             "MSI's lowest-power mode; only some firmwares have it")])
+        self.ctrl.picked.connect(
+            lambda choice: self._pick(choice))
+        self.buttons = self.ctrl.buttons
+        row.addWidget(self.ctrl)
+        row.addStretch(1)
+        self.box.addLayout(row)
+        self._cur = None
+
+    def _pick(self, choice: str):
+        # One honest rule: same-value clicks are the same no-op
+        # everywhere, so the write never happens when the EC already
+        # agrees.
+        if self._cur == choice:
+            return
+        self.win.set_key("super_battery", choice)
+
+    def refresh(self, st: dict, online: bool):
+        """Mirror the driver's attribute into the card.
+
+        A None value means the driver did not create the attribute, which
+        is the firmware's own "not built in": the row shows "?" and its
+        buttons stay dead with a tooltip saying why, rather than a
+        control that can only fail.
+        """
+        cur = st.get("super_battery")
+        self._cur = cur
+        self.val.setText(cur if cur is not None else "?")
+        self.ctrl.set_current(cur)
+        for ch, b in self.buttons.items():
+            b.setEnabled(online and cur is not None)
+            b.setToolTip("MSI's lowest-power mode; only some firmwares "
+                         "have it" if cur is not None else
+                         "this firmware does not expose this attribute")
+
+
+class PowerTab(QWidget):
+    """The power decisions: where charging stops, the firmware's own
+    lowest-power mode, and the battery's health."""
+
+    def __init__(self, win, parent=None):
+        super().__init__(parent)
+        self.setObjectName("Page")
+        self.win = win
+        lay = page_layout(self)
+        self.charge = ChargeCard(win)
+        lay.addWidget(self.charge)
+        row = QHBoxLayout()
+        row.setSpacing(PAGE_GAP)
+        self.battery = BatteryInfoCard(win)
+        self.superbat = SuperBatteryCard(win)
+        row.addWidget(self.battery, 2)
+        row.addWidget(self.superbat, 1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+
+    def refresh(self, st: dict):
+        self.charge.refresh(st)
+        self.battery.refresh(st)
+        self.superbat.refresh(st, bool(self.win.online))
+
+
+# --------------------------------------------------------------------------
+# the Devices page: the graphics switch, the panel, the camera and the keys
+# --------------------------------------------------------------------------
+
+class GraphicsCard(Card):
+    """The graphics-mode (MUX) switch: discrete is faster and hybrid is
+    cooler and longer-running, the same trade Dragon Center offers.
+
+    A switch is a reboot-backed, firmware-level act on a register only
+    reverse engineering has proven, so the card refuses in the right
+    places and says why everywhere it refuses."""
+
+    def __init__(self, win, parent=None):
+        super().__init__("Graphics mode", parent)
+        self.win = win
+        self._gfx: dict = {}
+        self.gfx_rows = {}
+        for label in ("running now", "at next boot"):
+            row, v = kv_row(label, self)
+            self.box.addLayout(row)
+            self.gfx_rows[label] = v
+
+        grow = QHBoxLayout()
+        grow.setSpacing(SPACE)
+        self.ctrl = SegmentedControl(
+            [(m, core.MUX_LABELS[m]) for m in core.MUX_MODES])
+        self.ctrl.picked.connect(self._graphics)
+        self.gfx_buttons = self.ctrl.buttons
+        grow.addWidget(self.ctrl, 1)
+        self.gfx_revert = QPushButton("Undo last switch")
+        self.gfx_revert.clicked.connect(self._graphics_revert)
+        grow.addWidget(self.gfx_revert, 0)
+        self.box.addLayout(grow)
+
+        # One status line saying the *reason* a control is dead, then the
+        # one paragraph that earns its keep: a switch is a reboot-backed,
+        # firmware-level act, and pretending it is as safe as a fan mode
+        # is the worse lie.  Everything else about the card explains
+        # itself.
+        self.gfx_warn = Notice()
+        self.box.addWidget(self.gfx_warn)
+        self.gfx_note = Notice(sev="warn")
+        self.gfx_note.set_note(
+            "Applies at the next reboot; this session is unaffected.  Off "
+            "unless \"AllowMuxSwitch\" is set; on firmware the MUX was "
+            "never proven for, it can leave the machine without a display.  "
+            "The previous value is backed up first.", "warn")
+        self.box.addWidget(self.gfx_note)
+
+    def _graphics(self, mode: str):
+        g = self._gfx or {}
+        if g.get("requested") == mode and not g.get("reboot_required"):
+            self.win.flash(f"already in {MUX_SHORT.get(mode, mode)} mode")
+            return
+        answer = QMessageBox.warning(
+            self, "Switch graphics mode",
+            f"Switch the graphics mode to {core.MUX_LABELS[mode]}?\n\n"
+            "This writes the graphics request into the UEFI variable "
+            f"{core.MUX_VAR_NAME} (byte 5 when the firmware speaks the "
+            "three-mode protocol, byte 1 otherwise) and arms the EC switch "
+            "trigger, EC 0x2e bit 6 on firmware without the marker.  It "
+            "takes effect at the NEXT REBOOT: nothing changes in this "
+            "session.\n\n"
+            "On a laptop whose MUX was never reverse engineered this can "
+            "leave the machine without a display, and recovery would then "
+            "mean resetting the firmware.  The current value is saved to a "
+            "backup first, and “Undo last switch” restores it.\n\n"
+            "Switch now and reboot later?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self.win.send({"cmd": "graphics", "action": "set", "mode": mode},
+                          tag="graphics")
+
+    def _graphics_revert(self):
+        backup = (self._gfx or {}).get("backup") or {}
+        answer = QMessageBox.warning(
+            self, "Undo graphics switch",
+            "Restore the graphics mode saved before the last switch "
+            f"({core.MUX_LABELS.get(backup.get('requested'), '?')})?\n\n"
+            "As with the switch itself, this needs a reboot to take effect.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self.win.send({"cmd": "graphics", "action": "revert"},
+                          tag="graphics")
+
+    def refresh(self, st: dict, online: bool):
+        g = st.get("graphics") or {}
+        self._gfx = g
+        self.gfx_rows["running now"].setText(
+            core.MUX_LABELS.get(g.get("effective")) or "unknown")
+        pending = bool(g.get("reboot_required"))
+        self.gfx_rows["at next boot"].setText(
+            (core.MUX_LABELS.get(g.get("requested")) or "unknown")
+            + ("  ·  reboot required" if pending else ""))
+
+        model_mux = core.feature("mux")
+        # The variable's own capability bits, when the firmware states
+        # them: a machine whose firmware says "no discrete" must refuse
+        # that one mode with the reason, not offer a button that can
+        # only fail.
+        caps = g.get("caps") or {}
+        discrete_banned = caps.get("discrete") is False
+        enabled = bool(g.get("enabled")) and bool(online) and model_mux
+        # The requested mode is what the buttons mirror: a pending switch
+        # shows what was asked for, exactly like the old row pair did.
+        self.ctrl.set_current(g.get("requested"))
+        for mode, b in self.gfx_buttons.items():
+            b.setEnabled(enabled and not (mode == core.MUX_DISCRETE
+                                           and discrete_banned))
+            if mode == core.MUX_DISCRETE and discrete_banned:
+                tip = ("the variable says this firmware does not offer "
+                       "discrete mode")
+            elif not model_mux:
+                tip = ("no model definition for this laptop enables the "
+                       "graphics switch")
+            elif not online:
+                tip = "the daemon is offline"
+            elif not enabled:
+                tip = ("set “AllowMuxSwitch”: true in the config to "
+                       "enable this")
+            else:
+                tip = ""
+            b.setToolTip(tip)
+        has_backup = bool(g.get("backup"))
+        self.gfx_revert.setEnabled(enabled and has_backup)
+        self.gfx_revert.setToolTip(
+            "Restore the value saved before the last switch" if has_backup
+            else "nothing has been switched yet")
+
+        # One status line, and it says the *reason* a control is dead
+        # rather than leaving a greyed-out button to be interpreted.
+        if not model_mux:
+            note, sev = ("no model definition for this laptop enables "
+                         "the graphics switch; run `msi-control detect` "
+                         "and see CONTRIBUTING.md"), "info"
+        elif not g.get("supported", True):
+            note, sev = ("✗ this firmware exposes neither the EC "
+                         f"graphics bit nor the {core.MUX_VAR_NAME} "
+                         "variable; the switch is not available "
+                         "here"), "crit"
+        elif not g.get("enabled"):
+            note, sev = ("switching is disabled; set “AllowMuxSwitch”: "
+                         f"true in {core.config_path()} and restart "
+                         "msi-controld"), "info"
+        elif not online:
+            note, sev = ("the daemon is offline, so nothing can be "
+                         "written"), "info"
+        elif discrete_banned:
+            note, sev = ("this firmware does not offer discrete mode; "
+                         "hybrid remains available"), "warn"
+        elif pending:
+            note, sev = ("a reboot is required for the requested mode "
+                         "to apply"), "hot"
+        else:
+            note, sev = "", "info"
+        self.gfx_warn.set_note(note, sev)
+
+
+class PanelCard(Card):
+    """Display overdrive, Dragon Center's other panel toggle.
+
+    On the machines it was measured on it is one bit of a register the
+    model already knows (on this project's GS66, the same byte as the
+    webcam and the MUX state), so it appears only when a model file
+    proves the bit and toggles instantly; there is no reboot wait like
+    the MUX has."""
+
+    def __init__(self, win, parent=None):
+        super().__init__("Panel overdrive", parent)
+        self.win = win
+        self._od: dict = {}
+        prow = QHBoxLayout()
+        prow.setSpacing(SPACE)
+        row, self.od_val = kv_row("display overdrive", self)
+        prow.addLayout(row)
+        self.ctrl = SegmentedControl([("on", "On"), ("off", "Off")])
+        self.ctrl.picked.connect(self._overdrive)
+        self.od_buttons = self.ctrl.buttons
+        prow.addWidget(self.ctrl)
+        prow.addStretch(1)
+        self.box.addLayout(prow)
+        self.note = Notice()
+        self.box.addWidget(self.note)
+
+    def _overdrive(self, key: str):
+        # One honest rule: same-value clicks are the same no-op
+        # everywhere, so the write never happens when the EC already
+        # agrees.
+        if self._od.get("on") == (key == "on"):
+            return
+        self.win.send({"cmd": "overdrive", "action": "set",
+                       "on": key == "on"}, tag="overdrive")
+
+    def refresh(self, st: dict, online: bool):
+        od = st.get("overdrive") or {}
+        self._od = od
+        supported = bool(od.get("supported"))
+        on = od.get("on")
+        self.od_val.setText("on" if on else
+                            ("off" if on is not None else "?"))
+        # Mirror the register's own value: an unknown reading leaves
+        # nothing checked rather than guessing one.
+        self.ctrl.set_current("on" if on else
+                              ("off" if on is not None else None))
+        enabled = supported and on is not None and online
+        for key, b in self.od_buttons.items():
+            b.setEnabled(enabled)
+        if not supported:
+            note, sev = ("no proven register in this laptop's model file, "
+                         "so the toggle stays off; an unproven EC bit is "
+                         "exactly the kind of write this app refuses"), "info"
+        elif on is None:
+            note, sev = ("the register is unreachable right now (daemon "
+                         "offline or the debug interface down)"), "info"
+        elif not online:
+            note, sev = "the daemon is offline, so nothing can be written", \
+                "info"
+        else:
+            note, sev = "", "info"
+        self.note.set_note(note, sev)
+
+
+class KeysCard(Card):
+    """The driver's own camera and key attributes: the EC-level camera
+    power and which side the Fn and Win keys sit on.
+
+    These are msi-ec sysfs attributes, not model registers: the driver
+    creates each one only on firmware that has the feature, so the
+    control is offered exactly when the attribute exists, the same rule
+    the shift and fan buttons follow.  The daemon already writes them
+    through its validated, read-back `set` path; this card is only the
+    front-end."""
+
+    SPECS = (
+        ("webcam", "camera", ("on", "off"),
+         "Power the built-in camera at the EC level; reversible"),
+        ("fn_key", "Fn key on", ("left", "right"),
+         "Which side the Fn key sits on (left is the factory layout)"),
+        ("win_key", "Win key on", ("left", "right"),
+         "Which side the Win key sits on"),
+    )
+
+    def __init__(self, win, parent=None):
+        super().__init__("Camera & keys", parent)
+        self.win = win
+        self.val = {}
+        self.ctrls = {}
+        self.dev_btns = {}
+        self._dev_cur = {}
+        for key, label, choices, tip in self.SPECS:
+            drow = QHBoxLayout()
+            drow.setSpacing(SPACE)
+            row, v = kv_row(label, self)
+            drow.addLayout(row)
+            ctrl = SegmentedControl(
+                [(ch, ch.capitalize(), tip) for ch in choices])
+            ctrl.picked.connect(
+                lambda choice, k=key: self._device(k, choice))
+            drow.addWidget(ctrl)
+            drow.addStretch(1)
+            self.box.addLayout(drow)
+            self.val[key] = v
+            self.ctrls[key] = ctrl
+            self.dev_btns[key] = ctrl.buttons
+
+    def _device(self, key: str, choice: str):
+        """One of the device buttons; same-value clicks are no-ops."""
+        if self._dev_cur.get(key) == choice:
+            return
+        self.win.set_key(key, choice)
+
+    def refresh(self, st: dict, online: bool):
+        """Mirror the driver's device attributes into the card.
+
+        A None value means the driver did not create the attribute, which
+        is the firmware's own "not built in": the row shows "?" and its
+        buttons stay dead with a tooltip saying why, rather than a
+        control that can only fail.
+        """
+        for key, label, choices, tip in self.SPECS:
+            cur = st.get(key)
+            self._dev_cur[key] = cur
+            self.val[key].setText(cur if cur is not None else "?")
+            self.ctrls[key].set_current(cur)
+            for ch, b in self.dev_btns[key].items():
+                b.setEnabled(online and cur is not None)
+                b.setToolTip(tip if cur is not None else
+                             "this firmware does not expose this attribute")
+
+
+class DevicesTab(QWidget):
+    """The machine's own toggles: the graphics switch, the panel, the
+    camera and the key sides.  Nothing here tunes performance; these are
+    "what hardware is on" decisions, so they live together, apart from
+    the tuning page."""
+
+    def __init__(self, win, parent=None):
+        super().__init__(parent)
+        self.setObjectName("Page")
+        self.win = win
+        lay = page_layout(self)
+        self.gfx = GraphicsCard(win)
+        lay.addWidget(self.gfx)
+        row = QHBoxLayout()
+        row.setSpacing(PAGE_GAP)
+        self.panel = PanelCard(win)
+        self.keys = KeysCard(win)
+        row.addWidget(self.panel, 1)
+        row.addWidget(self.keys, 1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+
+    def refresh(self, st: dict):
+        online = bool(self.win.online)
+        self.gfx.refresh(st, online)
+        self.panel.refresh(st, online)
+        self.keys.refresh(st, online)
+
+
+# --------------------------------------------------------------------------
+# the Profiles page
+# --------------------------------------------------------------------------
 
 class ProfilesTab(QWidget):
     def __init__(self, win, parent=None):
@@ -3560,8 +4207,8 @@ class ProfilesTab(QWidget):
         right.box.addWidget(b1)
         right.box.addWidget(b2)
         # Top-aligned so the card is only as tall as its contents: letting it
-        # stretch to match the (tall) profile list left a large void under the
-        # two buttons that reads as a broken layout.
+        # stretch to match the (tall) profile list left a large void under
+        # the two buttons that reads as a broken layout.
         right.box.addStretch(1)
         lay.addWidget(right, 1, Qt.AlignTop)
         self._names: list = []
@@ -3606,8 +4253,8 @@ class ProfilesTab(QWidget):
             f"Delete the profile “{name}”?  This cannot be undone.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer == QMessageBox.Yes:
-            self.win.send({"cmd": "profile", "action": "delete", "name": name},
-                          tag="profile:delete")
+            self.win.send({"cmd": "profile", "action": "delete",
+                           "name": name}, tag="profile:delete")
 
     def refresh(self, st: dict):
         profs = st.get("profiles") or {}
@@ -3634,17 +4281,23 @@ class ProfilesTab(QWidget):
                 self.listw.addItem(it)
             if keep in self._names:
                 for i in range(self.listw.count()):
-                    if self.listw.item(i).data(Qt.ItemDataRole.UserRole) == keep:
+                    if self.listw.item(i).data(Qt.ItemDataRole.UserRole) \
+                            == keep:
                         self.listw.setCurrentRow(i)
                         break
         self.apply_btn.setEnabled(bool(self.win.online))
-        # Save and delete are daemon writes too, so they follow the same rule
-        # the rest of the app uses: with the daemon down nothing is writable.
-        # Leaving them live only produced a "✗" on click, which reads as a
-        # bug rather than the offline state the banner already explains.
+        # Save and delete are daemon writes too, so they follow the same
+        # rule the rest of the app uses: with the daemon down nothing is
+        # writable.  Leaving them live only produced a "✗" on click, which
+        # reads as a bug rather than the offline state the banner already
+        # explains.
         self.save_btn.setEnabled(bool(self.win.online))
         self.delete_btn.setEnabled(bool(self.win.online))
 
+
+# --------------------------------------------------------------------------
+# the Settings page: the app's own preferences, then Diagnostics
+# --------------------------------------------------------------------------
 
 class SettingsTab(QWidget):
     def __init__(self, win, parent=None):
@@ -3657,6 +4310,87 @@ class SettingsTab(QWidget):
         # poll, on the GUI thread.
         self._reg_errors = core.model_errors()
         lay = page_layout(self)
+
+        # -- the app's own preferences ---------------------------------------
+        # What the app looks like and how it starts is a different thing
+        # from what the daemon is doing, and the split is visible: the
+        # preferences a person touches once, then the Diagnostics area an
+        # expert reaches for.  One page, two halves, no junk drawer.
+        lay.addWidget(subhead("Application"))
+
+        acc = Card("Appearance")
+        self.accent_ctrl = SegmentedControl(
+            [(key, ACCENTS[key]["label"]) for key in ACCENTS])
+        self.accent_ctrl.picked.connect(
+            lambda key: self.win.set_accent(key))
+        self.accent_btns = self.accent_ctrl.buttons
+        # Mirror the accent this process is already wearing, so the row
+        # starts checked; sync_accent keeps it true after a change.
+        self.accent_ctrl.set_current(ACCENT)
+        acc.box.addWidget(self.accent_ctrl)
+        lay.addWidget(acc)
+
+        tray = Card("Tray icon")
+        self.tray_show = QCheckBox("Show the temperature on the tray icon")
+        self.tray_show.setToolTip(
+            "When off, the tray shows the app mark with no reading on it.  "
+            "The tooltip still carries both temperatures either way.")
+        self.tray_show.toggled.connect(lambda _=False: self._tray_changed())
+        tray.box.addWidget(self.tray_show)
+        row = QHBoxLayout()
+        row.setSpacing(SPACE)
+        self.tray_ctrl = SegmentedControl([
+            ("colour", "Colour", "Tint the shield by the temperature band"),
+            ("white", "White", "Draw the reading in white"),
+            ("black", "Black", "Draw the reading in black")])
+        self.tray_ctrl.picked.connect(self._tray_changed)
+        self.tray_mode_btns = self.tray_ctrl.buttons
+        row.addWidget(self.tray_ctrl)
+        row.addStretch(1)
+        tray.box.addLayout(row)
+        self.tray_note = Notice(
+            "This desktop does not provide a system tray, so the icon has "
+            "nowhere to appear.  The choice is remembered anyway.")
+        self.tray_note.setVisible(False)
+        tray.box.addWidget(self.tray_note)
+        lay.addWidget(tray)
+
+        start = Card("Startup")
+        self.start_boot = QCheckBox("Start with the session")
+        self.start_boot.setToolTip(
+            "The standard XDG autostart entry for this user "
+            "(~/.config/autostart/msi-control.desktop)")
+        self.start_boot.toggled.connect(self._startup_toggled)
+        start.box.addWidget(self.start_boot)
+        self.start_hidden = QCheckBox("Start in the tray")
+        self.start_hidden.setToolTip(
+            "The app starts with no window; the tray icon opens it.  "
+            "Without a system tray the window opens as usual.")
+        self.start_hidden.toggled.connect(self._startup_toggled)
+        start.box.addWidget(self.start_hidden)
+        # Before the first poll lands, so the boxes are not briefly wrong.
+        self._sync_startup_controls()
+        lay.addWidget(start)
+
+        sections = Card("Advanced tuning")
+        self.sec_freq = QCheckBox("Show the CPU frequency card")
+        self.sec_freq.setToolTip("The all-core CPU maximum and its four "
+                                 "quick slots, on the Performance page")
+        self.sec_freq.setChecked(win.section_visible("freq"))
+        self.sec_freq.toggled.connect(
+            lambda on: win.set_section_visible("freq", on))
+        sections.box.addWidget(self.sec_freq)
+        self.sec_uv = QCheckBox("Show the CPU undervolt card")
+        self.sec_uv.setToolTip("Intel voltage offsets; needs a BIOS unlock "
+                               "and AllowUndervolt")
+        self.sec_uv.setChecked(win.section_visible("undervolt"))
+        self.sec_uv.toggled.connect(
+            lambda on: win.set_section_visible("undervolt", on))
+        sections.box.addWidget(self.sec_uv)
+        lay.addWidget(sections)
+
+        # -- diagnostics ------------------------------------------------------
+        lay.addWidget(subhead("Diagnostics"))
 
         card = Card("Daemon")
         self._daemon_rows = {}
@@ -3704,97 +4438,6 @@ class SettingsTab(QWidget):
         self._selftest_markdown = ""
         lay.addWidget(st_card)
 
-        tray = Card("Tray icon")
-        self.tray_show = QCheckBox("Show the temperature on the tray icon")
-        self.tray_show.setToolTip(
-            "When off, the tray shows the app mark with no reading on it.  "
-            "The tooltip still carries both temperatures either way.")
-        self.tray_show.toggled.connect(lambda _=False: self._tray_changed())
-        tray.box.addWidget(self.tray_show)
-        row = QHBoxLayout()
-        row.setSpacing(SPACE)
-        self.tray_modes = QButtonGroup(self)
-        self.tray_modes.setExclusive(True)
-        self.tray_mode_btns = {}
-        for key, label in (("colour", "Colour"), ("white", "White"),
-                           ("black", "Black")):
-            b = QPushButton(label)
-            b.setCheckable(True)
-            b.setToolTip({
-                "colour": "Tint the shield by the temperature band",
-                "white": "Draw the reading in white",
-                "black": "Draw the reading in black",
-            }[key])
-            mark_checked(b)
-            b.clicked.connect(lambda _=False, k=key: self._tray_changed(k))
-            self.tray_modes.addButton(b)
-            self.tray_mode_btns[key] = b
-            row.addWidget(b)
-        row.addStretch(1)
-        tray.box.addLayout(row)
-        self.tray_note = hint_label(
-            "This desktop does not provide a system tray, so the icon has "
-            "nowhere to appear.  The choice is remembered anyway.", tray)
-        self.tray_note.setVisible(False)
-        tray.box.addWidget(self.tray_note)
-        lay.addWidget(tray)
-
-        sections = Card("Sections")
-        self.sec_freq = QCheckBox("Show the Frequency page")
-        self.sec_freq.setToolTip("The all-core CPU maximum and its four "
-                                 "quick slots")
-        self.sec_freq.setChecked(win.section_visible("freq"))
-        self.sec_freq.toggled.connect(
-            lambda on: win.set_section_visible("freq", on))
-        sections.box.addWidget(self.sec_freq)
-        self.sec_uv = QCheckBox("Show the Undervolt page")
-        self.sec_uv.setToolTip("Intel voltage offsets; needs a BIOS unlock "
-                               "and AllowUndervolt")
-        self.sec_uv.setChecked(win.section_visible("undervolt"))
-        self.sec_uv.toggled.connect(
-            lambda on: win.set_section_visible("undervolt", on))
-        sections.box.addWidget(self.sec_uv)
-        lay.addWidget(sections)
-
-        start = Card("Startup")
-        self.start_boot = QCheckBox("Start with the session")
-        self.start_boot.setToolTip(
-            "The standard XDG autostart entry for this user "
-            "(~/.config/autostart/msi-control.desktop)")
-        self.start_boot.toggled.connect(self._startup_toggled)
-        start.box.addWidget(self.start_boot)
-        self.start_hidden = QCheckBox("Start in the tray")
-        self.start_hidden.setToolTip(
-            "The app starts with no window; the tray icon opens it.  "
-            "Without a system tray the window opens as usual.")
-        self.start_hidden.toggled.connect(self._startup_toggled)
-        start.box.addWidget(self.start_hidden)
-        # Before the first poll lands, so the boxes are not briefly wrong.
-        self._sync_startup_controls()
-        lay.addWidget(start)
-
-        acc = Card("Accent colour")
-        row = QHBoxLayout()
-        row.setSpacing(SPACE)
-        self.accent_btns: dict = {}
-        self._accent_group = QButtonGroup(self)
-        self._accent_group.setExclusive(True)
-        # The dict's insertion order is the row's display order, so the
-        # default sits first and a new preset can never be shuffled into a
-        # different place per theme.
-        for key in ACCENTS:
-            b = QPushButton(ACCENTS[key]["label"])
-            b.setCheckable(True)
-            mark_checked(b)
-            b.setChecked(key == ACCENT)
-            b.clicked.connect(lambda _=False, k=key: self.win.set_accent(k))
-            self._accent_group.addButton(b)
-            self.accent_btns[key] = b
-            row.addWidget(b)
-        row.addStretch(1)
-        acc.box.addLayout(row)
-        lay.addWidget(acc)
-
         cfg = Card("Config")
         self.cfg_text = QPlainTextEdit()
         self.cfg_text.setReadOnly(True)
@@ -3828,6 +4471,7 @@ class SettingsTab(QWidget):
         self.raw_read.setToolTip("Read the byte at the address above")
         self.raw_read.clicked.connect(lambda: self._raw(None))
         self.raw_write = QPushButton("Write")
+        self.raw_write.setProperty("danger", True)
         self.raw_write.setToolTip(
             "Write the value into the address above.  Unvalidated EC "
             "access: one wrong byte can crash the machine.  Off unless "
@@ -3847,10 +4491,9 @@ class SettingsTab(QWidget):
         lay.addStretch(1)
 
     def sync_accent(self):
-        """Mirror the accent in the buttons; a click would loop otherwise."""
-        for key, b in self.accent_btns.items():
-            with QSignalBlockerSafe(b):
-                b.setChecked(key == ACCENT)
+        """Mirror the accent in the segments; a click would loop
+        otherwise."""
+        self.accent_ctrl.set_current(ACCENT)
 
     def _reapply(self):
         self.win.send({"cmd": "reapply"})
@@ -3870,8 +4513,8 @@ class SettingsTab(QWidget):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
-        # The walk over every mode can outlive the terse 5 s command budget;
-        # the self-test is the one long command this app sends.
+        # The walk over every mode can outlive the terse 5 s command
+        # budget; the self-test is the one long command this app sends.
         self.selftest_btn.setEnabled(False)
         self.win.send({"cmd": "selftest"}, tag="selftest", timeout=60.0)
 
@@ -3930,21 +4573,22 @@ class SettingsTab(QWidget):
     def _sync_tray_controls(self):
         """Mirror the window's tray state into the controls.
 
-        Guarded with a signal blocker: these are the very controls that write
-        that state, and re-setting them must not fire `_tray_changed` again.
-        The poll calls this every 1.5 s, so without the guard each poll would
-        rewrite the settings and resync the widgets for nothing.
+        Guarded with signal blockers: these are the very controls that
+        write that state, and re-setting them must not fire
+        `_tray_changed` again.  The poll calls this every 1.5 s, so
+        without the guard each poll would rewrite the settings and resync
+        the widgets for nothing.
         """
         avail = bool(self.win.tray)
         show = bool(self.win.tray_temp)
         with QSignalBlockerSafe(self.tray_show):
             self.tray_show.setChecked(show)
         self.tray_show.setEnabled(avail)
-        for key, b in self.tray_mode_btns.items():
-            with QSignalBlockerSafe(b):
-                b.setChecked(key == self.win.tray_colour)
-            # The mode only means anything while the number is being drawn.
+        for b in self.tray_mode_btns.values():
+            # The ink choice only means anything while the number is
+            # being drawn.
             b.setEnabled(avail and show)
+        self.tray_ctrl.set_current(self.win.tray_colour)
         self.tray_note.setVisible(not avail)
 
     def _startup_toggled(self, _on=False):
@@ -4002,41 +4646,44 @@ class SettingsTab(QWidget):
             f"{core.MODEL_SCHEMA}")
         cfg = st.get("config") or {}
         text = json.dumps(cfg, indent=2, sort_keys=True)
-        # Only replace the dump when it changed: setPlainText on every poll
-        # reset the caret and any selection the reader had mid-diff, which
-        # made copying a config line off this card impossible.
+        # Only replace the dump when it changed: setPlainText on every
+        # poll reset the caret and any selection the reader had mid-diff,
+        # which made copying a config line off this card impossible.
         if self.cfg_text.toPlainText() != text:
             self.cfg_text.setPlainText(text)
         self._sync_startup_controls()
-        # Re-apply and capture-factory are daemon writes; disable them with
-        # the daemon, same as every other writer in the app.
+        # Re-apply and capture-factory are daemon writes; disable them
+        # with the daemon, same as every other writer in the app.
         online = bool(self.win.online)
         self.reapply_btn.setEnabled(online)
         self.selftest_btn.setEnabled(online)
         curve_ok = core.feature("fan_curve")
         self.factory_btn.setEnabled(online and curve_ok)
         self.factory_btn.setToolTip("" if curve_ok else
-                                    "this laptop has no fan-curve registers "
-                                    "in the registry, so there is nothing to "
-                                    "capture")
-        # Fit the box to the text so a read-only dump has no scrollbar, but
-        # cap it so a future key cannot push the raw console off the tab.
-        # Measured from the line count and the font, NOT from
-        # QTextDocument.size(): an unshown document reports its (lazy, wrong)
-        # layout size, 8 px for an eight-line dump, which is how the box
-        # ended up one line tall with a scrollbar behind it.
+                                    "this laptop has no fan-curve "
+                                    "registers in the registry, so there "
+                                    "is nothing to capture")
+        # Fit the box to the text so a read-only dump has no scrollbar,
+        # but cap it so a future key cannot push the raw console off the
+        # page.  Measured from the line count and the font, NOT from
+        # QTextDocument.size(): an unshown document reports its (lazy,
+        # wrong) layout size, 8 px for an eight-line dump, which is how
+        # the box ended up one line tall with a scrollbar behind it.
         fm = self.cfg_text.fontMetrics()
         lines = max(1, self.cfg_text.document().blockCount())
         self.cfg_text.setFixedHeight(min(lines * fm.lineSpacing() + 26, 260))
         if not cfg.get("AllowRaw"):
-            note, enabled = "raw access is disabled (AllowRaw: false)", False
+            note, enabled = "raw access is disabled (AllowRaw: false)", \
+                False
         elif not self.win.online:
-            note, enabled = "raw access allowed, but the daemon is offline", False
+            note, enabled = \
+                "raw access allowed, but the daemon is offline", False
         else:
             note, enabled = "raw access is ENABLED; be careful", True
         self.allow_raw.setText(note)
         self.allow_raw.setStyleSheet(
-            f"color:{COL_WARM}" if enabled else f"color:{muted_color(self)}")
+            f"color:{COL_WARM}" if enabled
+            else f"color:{muted_color(self)}")
         # The two raw fields directly: no findChildren walk over widgets
         # we already hold by name.
         for w in (self.raw_addr, self.raw_val,
@@ -4240,12 +4887,12 @@ class ModelBanner(QFrame):
 
 
 class Sidebar(QWidget):
-    """Icon + label navigation, one entry per visible section.
+    """Icon + label navigation, one entry per section.
 
-    The entries are handed over by the window rather than fixed here,
-    because two of the sections (frequency, undervolt) are opt-in per
-    user: the same person may want them on a tuned machine and off on a
-    borrowed one, and the sidebar is where that choice becomes visible.
+    The entries are handed over by the window rather than fixed here, so
+    the sidebar and the window's own section table are one list by
+    construction: a section reachable by shortcut but absent from the nav
+    (or the other way round) is the bug check_nav_matches_tabs pins.
     """
 
     def __init__(self, win, parent=None):
@@ -4323,10 +4970,11 @@ class MainWindow(QMainWindow):
         if self.tray_colour not in TRAY_TEMP_MODES:
             self.tray_colour = "colour"
         self._last_status: dict = {}
-        # Which of the opt-in sections this user wants to see.  Frequency
-        # and Undervolt tune the CPU rather than the MSI EC, so they are
-        # personal preference, off the sidebar for whoever does not want
-        # them and back on the moment the checkbox changes.
+        # Which of the Performance page's advanced cards this user wants.
+        # The keys keep their historical names and QSettings paths
+        # (sections/freq, sections/undervolt) so a saved choice survives
+        # the regrouping; what they gate moved from whole sections to
+        # cards on the Performance page.
         self._section_prefs = {
             "freq": self._qs.value("sections/freq", True, type=bool),
             "undervolt": self._qs.value("sections/undervolt", True,
@@ -4342,24 +4990,33 @@ class MainWindow(QMainWindow):
 
         self.dash = DashboardTab(self)
         self.perf = PerformanceTab(self)
-        self.cpu = CpuFreqTab(self)
-        self.uv = UndervoltTab(self)
-        self.fans = FansTab(self)
-        self.batt = BatteryTab(self)
+        self.power = PowerTab(self)
+        self.devices = DevicesTab(self)
         self.profs = ProfilesTab(self)
         self.settings = SettingsTab(self)
+        # The tray's quick slots and the startup undervolt set read the
+        # advanced cards directly; the aliases keep those helpers one
+        # name long wherever the window talks to them.
+        self.cpu = self.perf.freq
+        self.uv = self.perf.uv
+        # Apply the saved advanced-card choices once, without writing
+        # QSettings back: a settings file created mid-startup is a side
+        # effect no reader expects (the smoke suite's persistence check
+        # asserts the file starts absent).
+        for key, on in self._section_prefs.items():
+            self.perf.set_card_visible(key, on)
 
         # One ordered description of the sections; the sidebar is built
         # from it and so are the Ctrl+N shortcuts, so a page can never be
         # reachable by a shortcut but not visible in the nav (or vice
-        # versa).  A `None` key means "always visible".
+        # versa).  SECTION_ORDER, which the Dashboard's "Right now" links
+        # are built from before this table exists, must name the same
+        # pages in the same order; the smoke test pins the two together.
         self._sections = (
             (None, "Dashboard", "dashboard", self.dash),
             (None, "Performance", "bolt", self.perf),
-            ("freq", "Frequency", "cpu", self.cpu),
-            ("undervolt", "Undervolt", "volt", self.uv),
-            (None, "Fans", "fans", self.fans),
-            (None, "Battery", "battery", self.batt),
+            (None, "Power", "battery", self.power),
+            (None, "Devices", "devices", self.devices),
             (None, "Profiles", "profiles", self.profs),
             (None, "Settings", "settings", self.settings),
         )
@@ -4395,16 +5052,11 @@ class MainWindow(QMainWindow):
 
         # Restore after the tabs exist, so the saved index has somewhere to
         # land.  A saved index that is out of range is ignored rather than
-        # clamped: a stale 6 in a 6-section stack is a guess, not a
-        # preference.
+        # clamped: a stale index from the eight-section era is a guess,
+        # not a preference, and the bounds check is what drops it.
         saved_tab = self._qs.value("tab", type=int)
         if isinstance(saved_tab, int) and 0 <= saved_tab < self.tabs.count():
             self.tabs.setCurrentIndex(saved_tab)
-            # A saved page a hidden section owns (Frequency saved on one
-            # desktop, then turned off in Settings here) lands on the
-            # first visible page instead of an unreachable one.
-            if saved_tab not in {e[2] for e in self._nav_entries}:
-                self.tabs.setCurrentIndex(self._nav_entries[0][2])
         geo = self._qs.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
@@ -4464,17 +5116,17 @@ class MainWindow(QMainWindow):
     def toggle_sidebar(self) -> None:
         """Tuck the section list away or bring it back (Ctrl+B).
 
-        The Ctrl+1..8 shortcuts keep working while it is hidden, the
+        The Ctrl+1..6 shortcuts keep working while it is hidden, the
         header's chevron is always one click away, and the choice is
         remembered like the window geometry: a person who wants the
         space should not buy it back on every launch.
         """
         self.sidebar_visible = not self.sidebar_visible
-        # No sync() here, the same rule as set_section_visible(): the
-        # value is flushed by the window's close, and a settings file
-        # created mid-session is a side effect no reader expects (the
-        # smoke suite's persistence check asserts the file starts
-        # absent).
+        # No sync() here, the same rule as set_section_visible(): startup
+        # must create no settings file (the smoke suite pins that), but a
+        # deliberate action like this one landing on disk is normal -
+        # Qt 6 flushes a dirty QSettings cache on the next event-loop
+        # turn anyway, so an explicit sync would only pick the moment.
         self._qs.setValue("ui/sidebar", self.sidebar_visible)
         self.sidebar.setVisible(self.sidebar_visible)
         self.header.set_sidebar_state(self.sidebar_visible)
@@ -4485,16 +5137,21 @@ class MainWindow(QMainWindow):
         return bool(self._section_prefs.get(key, True))
 
     def set_section_visible(self, key: str, visible: bool):
+        """Show or hide one of the Performance page's advanced cards.
+
+        The checkbox lives on the Settings page; the change lands here and
+        on the Performance page at once, so the card can never be checked
+        as visible while being absent (or the other way round).
+        """
         self._section_prefs[key] = bool(visible)
         self._qs.setValue(f"sections/{key}", bool(visible))
-        self._rebuild_nav()
+        self.perf.set_card_visible(key, bool(visible))
 
     def _rebuild_nav(self):
         """(Re)build the sidebar and the shortcuts from the section table."""
         self._nav_entries = [
             (label, glyph, i)
-            for i, (key, label, glyph, _page) in enumerate(self._sections)
-            if key is None or self.section_visible(key)]
+            for i, (_key, label, glyph, _page) in enumerate(self._sections)]
         self.sidebar.set_entries(self._nav_entries)
         self._install_shortcuts()
         current = self.tabs.currentIndex()
@@ -4563,7 +5220,7 @@ class MainWindow(QMainWindow):
             # read-only fetch of the factory profile body (see _refresh)
             if "data" in msg:
                 self.profile_cache["factory"] = msg["data"]
-                self.fans.refresh_factory()
+                self.perf.refresh_factory()
             return
 
         if tag == "selftest":
@@ -4649,8 +5306,8 @@ class MainWindow(QMainWindow):
         # the one case the state cannot describe: a daemon that did not
         # answer and the reason why.
         self._conn_note = note or self._conn_note_of(st)
-        # Cache the factory profile body once, so the fans tab can draw it as
-        # a ghost under the editable curve.  "show" is read-only, never
+        # Cache the factory profile body once, so the curve editor can draw
+        # it as a ghost under the editable curve.  "show" is read-only, never
         # "apply", which would push settings into the EC as a side effect.
         profs = st.get("profiles") or {}
         if "factory" in (profs.get("saved") or []) \
@@ -4659,10 +5316,8 @@ class MainWindow(QMainWindow):
                                 "name": "factory"}, tag="factory")
         self.dash.refresh(st)
         self.perf.refresh(st)
-        self.cpu.refresh(st)
-        self.uv.refresh(st)
-        self.fans.refresh(st)
-        self.batt.refresh(st)
+        self.power.refresh(st)
+        self.devices.refresh(st)
         self.profs.refresh(st)
         self.settings.refresh(st)
         self._sync_connection()
@@ -4747,7 +5402,7 @@ class MainWindow(QMainWindow):
         for pct, act in self._tray_charge.items():
             act.setEnabled(online and charge_end is not None)
             act.setChecked(charge_end == pct)
-        # The slots change when the Frequency page stores or clears one, so
+        # The slots change when the frequency card stores or clears one, so
         # they are re-read and re-labelled on every status poll rather than
         # built once; setChecked staying gesture-free is what keeps the
         # mirror below the write.
@@ -4834,11 +5489,11 @@ class MainWindow(QMainWindow):
             act.triggered.connect(
                 lambda _=False, v=pct: self.set_key("charge_end", v))
             self._tray_charge[pct] = act
-        # The quick slots from the Frequency page, the same four the taskbar
-        # user set up there.  They live in QSettings, so the tray reads them
-        # from the page's own helper rather than keeping a second copy; an
-        # empty slot is hidden, and the round trip still goes through the
-        # daemon's validated write.
+        # The quick slots from the Performance page's frequency card, the
+        # same four the user set up there.  They live in QSettings, so the
+        # tray reads them from the card's own helper rather than keeping a
+        # second copy; an empty slot is hidden, and the round trip still
+        # goes through the daemon's validated write.
         self._tray_freq = {}
         freq_menu = menu.addMenu("CPU frequency limit")
         for i in range(1, 5):

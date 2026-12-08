@@ -16,6 +16,111 @@ it was made; the runbook convention is documented in `CONTRIBUTING.md`.
 
 ---
 
+## 2026-12-08 - the calm remake: six sections, honest bars, one grammar
+
+### Changed
+- **The section regroup: eight sections became six, by decision rather
+  than by mechanism.** The sidebar is now Dashboard, Performance, Power,
+  Devices, Profiles, Settings: everything "make it fast or quiet" is one
+  Performance page (shift mode, Cooler Boost, fan mode, both fan
+  curves, plus the CPU frequency limit and undervolting as advanced
+  cards), the charge limit and super battery are Power, and the
+  graphics switch, panel overdrive, camera and Fn/Win key sides are
+  Devices. A person deciding "quieter, please" no longer needs to know
+  that the shift mode lives in the EC, the fan curve in other EC
+  registers, the frequency ceiling in cpufreq sysfs and the voltage
+  offsets in an MSR mailbox. The `QSettings` keys `sections/freq` and
+  `sections/undervolt` are unchanged, so a saved "hide that" choice
+  survives; what they gate moved from whole sections to cards on the
+  Performance page, and the sidebar no longer changes when they toggle.
+  A stale saved tab index from the eight-section era is dropped by the
+  existing bounds check rather than clamped.
+- **The bars are honest now.** The old `QProgressBar` could not say "no
+  reading": its empty state and its zero state were the same picture,
+  so a missing fan duty painted as 0% and the GPU speed tile (which has
+  no ceiling to fill against) showed a dead track on every poll. It is
+  replaced by a purpose-painted `Meter` with three states: a fraction,
+  a real zero (an empty track, because zero is an answer), and no data
+  (hidden; the tile's sub-line says why). The fill eases toward the
+  newest fraction over ~240 ms so the 1.5 s poll still reads as
+  movement. Three scales were fixed while we were in there:
+  temperatures fill against 30..90 °C (the range the firmware's own fan
+  curve steers through) instead of 0..100, where a 45 °C idle and an
+  80 °C load both sat mid-track; the CPU speed meter fills against the
+  hardware maximum with the applied cap drawn as its tick (a capped
+  machine shows both the ceiling and where it was set, instead of a bar
+  that could never pass the cap); and the battery meter carries the
+  charge limit as its tick, which is what makes a bar that sits at 80%
+  read as the limit doing its job rather than stuck.
+- **Every tile carries a three-minute sparkline** (the last 120 polls,
+  auto-scaled, `None` samples as gaps rather than fake zeros). The GPU
+  clock, whose meter has no ceiling to fill against, finally moves:
+  the trend line is the part of the reading a number alone cannot show.
+- **One interaction grammar.** `SegmentedControl` replaces the seven
+  hand-rolled checkable-button rows (shift, fan, MUX, overdrive,
+  devices, tray inks, accent presets); the checked segment wears the
+  accent as a tint and an edge rather than a fill, so the data colours
+  stay the loudest saturated things on screen. `PendingBar` gives every
+  explicit write (charge limit, frequency, curves, undervolt) the same
+  Apply / Revert / pending-sentence row with the same wording and the
+  same offline-disable, where four pages previously hand-rolled four
+  dialects. `Notice` replaces the per-card styled warning labels with
+  one component and one severity scale (info, warn, hot, crit).
+- **The curve editor v2.** Preset shapes (quiet / balanced /
+  performance) load into the editor as an unsaved edit, validated by
+  `check_curve`; the T1..T6 / S1..S7 captions are gone, replaced by a
+  table labelled by meaning (fan speeds above the thresholds they
+  trigger, with the below-first-threshold duty explained); and dragging
+  a handle shows its exact values in a bubble beside it.
+- **The Dashboard's "Right now" card is a table of contents**: every
+  row is a quiet link that jumps to the page owning the setting, so the
+  summary and the control pages read as one app.
+- **Settings split in two halves**: the Application preferences
+  (appearance, tray, startup, advanced tuning) above a Diagnostics
+  subheader (daemon state, self-test, config dump, raw EC console),
+  ending the junk drawer. The raw Write button is now styled as the
+  danger it is.
+- The smoke suite grew `check_meter_states` and `check_curve_presets`,
+  and every pinned check was updated for the new section table; the
+  screenshots are six per theme again.
+- **The fan cards lost their duty bar.** The CPU-fan / GPU-fan tiles carry
+  the RPM number and its three-minute trend line and nothing else: the
+  duty is the firmware's target, not a speed, and under a number that
+  already says how fast the fan turns it read as a second gauge of the
+  same fact (or, on a firmware that publishes no duty, as a dead one).
+  `check_meter_states` pins the meter hidden on both fan cards whether
+  or not the EC reports a duty.
+- **Every page fits at half a laptop panel.** The Performance page's two
+  fan-curve cards need about a thousand pixels side by side, so at
+  960 px (half the reference machine's 1920 px panel, sidebar open) the
+  page grew a horizontal scrollbar, the one navigation nobody thinks to
+  look for; the shift/fan-mode pair missed by a few pixels too. Both
+  rows are `PairLayout` now: side by side while both cards' own minimum
+  widths fit, stacked when they do not, re-decided on every resize and
+  with no magic number in it. The new `check_half_width` walks all six
+  pages at 960x1080 with the sidebar open and asserts no page scrolls
+  sideways, no visible widget crosses its viewport's right edge, and
+  the stacking actually engages (stacked at half width, side by side on
+  a wide window).
+- **`check_settings_persistence` makes its own precondition true** rather
+  than hoping no earlier check turns the event loop: Qt 6 flushes a
+  dirty `QSettings` cache on the next event-loop turn, so the settings
+  the behaviour checks legitimately write (the sidebar toggle, the
+  advanced-cards gate, the freq slots) can land on disk at any
+  `processEvents()` - `check_half_width` was the first check in that
+  window to turn the loop, and its arrival exposed the fragility. The
+  check now flushes and clears the scratch file and pins the stronger
+  invariant: a full build + show + event-loop turn must create no
+  settings file, and only closeEvent does. The two GUI comments that
+  claimed settings flush "at window close" now say what Qt 6 actually
+  does.
+
+### Added
+- The `devices` nav glyph, and the undervolt editor's Revert (put the
+  editor back to what the CPU holds, without writing).
+
+---
+
 ## 2026-11-28 (follow-up) - device toggles, NVML GPU stats, the CPU load tile
 
 ### Added

@@ -27,7 +27,7 @@ does on Windows, on Linux, without Dragon Center:
   key swap and super battery, when the firmware's `msi-ec` driver exposes
   them. A machine that lacks a toggle shows it dead, with the reason, rather
   than guessing.
-* **Live monitoring**: CPU/GPU temperature, fan duty and **RPM**, plus what
+* **Live monitoring**: CPU/GPU temperature and fan **RPM**, plus what
   the kernel knows for free: the CPU's current running speed, the 1-minute
   load average, the GPU's clock when the driver publishes one, and memory in
   use. The temperatures are the EC's own sensors (the driver's
@@ -294,12 +294,17 @@ msi-control selftest --yes --pr           # the same, printing a paste-ready PR 
 ```
 
 …or run `msi-control-gui` (also in your application menu as **MSI Linux Control**). It has
-eight sections, reached from a sidebar: Dashboard, Performance, Frequency,
-Undervolting, Fans, Battery, Profiles, Settings. The sidebar itself tucks
+six sections, reached from a sidebar: Dashboard, Performance, Power, Devices,
+Profiles, Settings. The sidebar itself tucks
 away (`Ctrl+B`, or the chevron at the top-left corner, Notion-style) when
 you want the whole window for the readings, and it comes back the same way.
-The Frequency and Undervolting
-sections can be hidden from Settings by anyone who does not use them. The window,
+The sections follow what you decide, not which kernel interface a knob talks
+to: everything "make it fast or quiet" (shift mode, Cooler Boost, fan mode,
+both editable fan curves, plus the CPU frequency limit and undervolting as
+advanced cards) is one Performance page, the charge limit and super battery
+are Power, and the graphics switch, panel overdrive, camera and key sides
+are Devices. The frequency and undervolt cards can be hidden from Settings
+by anyone who does not use them. The window,
 the menu entry and the tray all carry the same
 mark (MSI's red shield with **Tux** on it, and nothing else): it is built to be
 read at the 16-22 px a taskbar actually renders, where a tile and a model
@@ -309,16 +314,17 @@ machine's heat without opening anything. Settings can switch that copy to a
 flat white or flat black shield to match a light or a dark panel, or turn the
 reading off altogether. The tray also carries a menu with the everyday
 switches on it: show the window, jump straight to a performance mode, Cooler
-Boost, one of the three charge limits, and the Frequency page's four quick
+Boost, one of the three charge limits, and the frequency card's four quick
 slots under a CPU frequency limit submenu (plus a Full speed action), all
 through the same validated
 daemon writes as the window, so a laptop that is doing fine never has to be
-opened to change one of them. The Performance section also carries the graphics
-switch, for the same reason MSI Center puts it there, and the panel overdrive
-toggle when this laptop's model file has proven its register.
+opened to change one of them. The Devices section carries the graphics
+switch, the panel overdrive toggle (when this laptop's model file has proven
+its register), and the camera and key toggles.
 
 If no model file matches your laptop, the window carries an amber banner saying
-so, the Fans section goes read-only with a notice, and the Settings section
+so, the curve editor on the Performance page goes read-only with a notice, and
+the Settings section
 shows the model and where to get one; the app degrades to what the firmware
 really supports instead of offering controls it cannot honour.
 

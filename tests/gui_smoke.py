@@ -361,8 +361,21 @@ def check_control_sizes(win) -> None:
         return max(w.sizeHint().height(), w.minimumSizeHint().height(),
                    w.minimumSize().height())
 
-    hero = win.perf.boost_btn
-    buttons = [b for b in win.findChildren(QPushButton) if b is not hero]
+    hero = win.perf.boost.boost_btn
+    # The in-card link buttons (the Dashboard's "Right now" rows) are a
+    # documented exception: navigation, not an action, so they are text
+    # height by design (see the [link] rule in the stylesheet). Pin their
+    # compactness too, so the exception cannot quietly become a second,
+    # undocumented rung.
+    links = [b for b in win.findChildren(QPushButton)
+             if b.property("link")]
+    assert links, "the dashboard's link rows are gone"
+    for b in links:
+        assert 0 < eff(b) < rung, (
+            f"a link row is {eff(b)} px tall; it must stay compact rather "
+            "than join the control rung")
+    buttons = [b for b in win.findChildren(QPushButton)
+              if b is not hero and not b.property("link")]
     assert len(buttons) >= 25, f"only found {len(buttons)} buttons"
     got = {eff(b) for b in buttons}
     assert got == {rung}, (
@@ -382,7 +395,7 @@ def check_control_sizes(win) -> None:
     # The hero is the one control that is deliberately not on the rung.
     assert eff(hero) > rung, \
         "the cooler-boost button is not oversized any more"
-    assert win.batt.slider.minimumHeight() == gui.H_SLIDER
+    assert win.power.charge.slider.minimumHeight() == gui.H_SLIDER
 
     # The Dashboard's tiles are one height and its columns one width.  A
     # sub-line that wraps to two lines used to make its row 18 px taller
@@ -465,9 +478,11 @@ def check_sidebar_toggle(win) -> None:
     win.toggle_sidebar()
     assert not win.sidebar.isHidden(), "toggle did not bring the list back"
     assert win._qs.value("ui/sidebar", type=bool) is True
-    # leave nothing behind for the persistence check: the key is
-    # removed unsynced, because even an emptied settings file would sit
-    # on disk and that check asserts the file starts out absent
+    # leave nothing behind: the key is removed, and Qt 6 flushes a dirty
+    # QSettings cache on the next event-loop turn anyway, so an unsynced
+    # remove is not a way to keep the file off disk.  The persistence
+    # check flushes and clears the scratch file itself; removing the key
+    # just leaves this suite's scratch as empty as it found it.
     win._qs.remove("ui/sidebar")
     assert not win.sidebar.isHidden()
 
@@ -501,7 +516,7 @@ def check_type_scale(win) -> None:
              win.dash.gpu_hz, win.dash.memory, win.dash.battery)
     sizes = {t.value.font().pixelSize() for t in tiles}
     assert sizes == {gui.TYPE_DISPLAY}, f"tile value sizes: {sizes}"
-    assert win.batt.label.font().pixelSize() == gui.TYPE_H1
+    assert win.power.charge.label.font().pixelSize() == gui.TYPE_H1
 
     captions = {t.title.font().pixelSize() for t in tiles}
     captions |= {win.dash.modes.title.font().pixelSize()}
@@ -510,18 +525,40 @@ def check_type_scale(win) -> None:
         assert t.title.font().bold(), "card captions must be bold"
 
 
-def check_battery_apply_state(win) -> None:
-    """The Battery tab's pending-vs-applied contract, driven directly.
+def check_right_now_links(win) -> None:
+    """The Dashboard's "Right now" rows are links to the owning pages.
 
-    The old tab wrote the EC the moment the slider was released, so a slow
+    A dead link renders exactly like a label, which is why it has to be
+    clicked rather than eyeballed.
+    """
+    from PySide6.QtWidgets import QPushButton
+
+    win._refresh(FAKE)
+    for label, want in (("Performance", 1), ("Fan mode", 1),
+                        ("Cooler boost", 1), ("Charge limit", 2),
+                        ("Graphics", 3)):
+        btns = [b for b in win.dash.modes.findChildren(QPushButton)
+                if b.text() == label]
+        assert len(btns) == 1, (label, len(btns))
+        btns[0].click()
+        assert win.tabs.currentIndex() == want, \
+            (label, win.tabs.currentIndex())
+    win.tabs.setCurrentIndex(0)
+
+
+def check_battery_apply_state(win) -> None:
+    """The Power page's charge card: the pending-vs-applied contract,
+    driven directly.
+
+    The old card wrote the EC the moment the slider was released, so a slow
     drag reprogrammed the charger several times on the way to the intended
     value.  Now nothing is written until Apply, and the button says so -
     both halves are asserted here.
     """
     from PySide6.QtCore import Qt
 
-    batt = win.batt
-    # After the first refresh the tab knows the EC holds 60.
+    batt = win.power.charge
+    # After the first refresh the card knows the EC holds 60.
     assert batt._applied == 60, batt._applied
     assert not batt._dirty(), "nothing should be pending yet"
     assert not batt.apply_btn.isEnabled(), "Apply must be off with no change"
@@ -579,7 +616,7 @@ def check_battery_apply_state(win) -> None:
     # An unreadable threshold is the EC's genuine unset boot state (the
     # driver's get_end_threshold returns -ENODATA when the charge byte reads
     # 0).  That must NOT lock the user out of setting a limit - it is the
-    # one situation where they most need to.  So the tab treats "the EC is
+    # one situation where they most need to.  So the card treats "the EC is
     # holding nothing" as something to apply, enables the button, and says
     # plainly that the current value cannot be read.
     empty = dict(FAKE)
@@ -613,7 +650,7 @@ def check_curve_keyboard(win) -> None:
     from PySide6.QtCore import QEvent, Qt
     from PySide6.QtGui import QKeyEvent
 
-    canvas = win.fans.canvases["cpu"]
+    canvas = win.perf.curves["cpu"].canvas
     assert canvas.focusPolicy() == Qt.StrongFocus, "canvas is not focusable"
     assert canvas.accessibleName(), "canvas has no accessible name"
 
@@ -677,15 +714,16 @@ def check_curve_keyboard(win) -> None:
     assert canvas.speeds == [speeds[0], speeds[1], speeds[1],
                              *speeds[3:]], canvas.speeds
 
-    # Restore, so the screenshots taken after this are of the real curve.
+    # Restore, so the checks that run after this start from the real curve.
     canvas.set_curve(temps, speeds)
 
 
 def check_performance_tab(win) -> None:
-    """The Performance tab must show EC truth, and never over-enable a control.
+    """The Performance page must show EC truth, and never over-enable a
+    control.
 
-    Nothing else in the suite looked at this tab's widgets, so a regression
-    that left every mode button clickable while the daemon was offline, or
+    Nothing else in the suite looked at the mode controls, so a regression
+    that left every segment clickable while the daemon was offline, or
     that showed two modes checked at once, would pass silently.
     """
     perf = win.perf
@@ -694,33 +732,36 @@ def check_performance_tab(win) -> None:
     st = {**FAKE, "shift": {"current": "sport",
                             "available": FAKE["shift"]["available"]}}
     win._refresh(st)
-    checked = [n for n, b in perf.buttons.items() if b.isChecked()]
+    checked = [n for n, b in perf.shift.buttons.items() if b.isChecked()]
     assert checked == ["sport"], f"checked modes: {checked}"
+    # The fan mode segments mirror the EC the same way.
+    assert perf.fanmode.buttons["auto"].isChecked(), "fan mode not mirrored"
 
     # --- a mode this firmware does not offer is disabled, not half-alive ---
     st = {**st, "shift": {"current": "sport", "available": ["eco", "comfort"]}}
     win._refresh(st)
-    assert not perf.buttons["sport"].isEnabled(), "unsupported mode enabled"
-    assert perf.buttons["eco"].isEnabled()
+    assert not perf.shift.buttons["sport"].isEnabled(), "unsupported mode enabled"
+    assert perf.shift.buttons["eco"].isEnabled()
 
-    # --- offline disables every control on the tab ---
+    # --- offline disables every control on the page ---
     win.online = False
     win._refresh(st)
-    assert not perf.buttons["eco"].isEnabled(), "button live while offline"
-    assert not perf.boost_btn.isEnabled(), "boost live while offline"
+    assert not perf.shift.buttons["eco"].isEnabled(), "button live while offline"
+    assert not perf.boost.boost_btn.isEnabled(), "boost live while offline"
     win.online = True
 
     # --- cooler boost: check-state, wording and hot styling follow the EC ---
     st = {**FAKE, "cooler_boost": "on"}
     win._refresh(st)
-    assert perf.boost_btn.isChecked(), "boost not shown as on"
-    assert "COOLER BOOST ON" in perf.boost_btn.text(), perf.boost_btn.text()
-    assert "background:" in perf.boost_btn.styleSheet(), "no hot styling"
+    assert perf.boost.boost_btn.isChecked(), "boost not shown as on"
+    assert "COOLER BOOST ON" in perf.boost.boost_btn.text(), \
+        perf.boost.boost_btn.text()
+    assert "background:" in perf.boost.boost_btn.styleSheet(), "no hot styling"
 
     win._refresh({**FAKE, "cooler_boost": "off"})
-    assert not perf.boost_btn.isChecked(), "boost stuck on"
-    assert "hold" in perf.boost_btn.text(), perf.boost_btn.text()
-    assert perf.boost_btn.styleSheet() == "", "hot styling stuck on"
+    assert not perf.boost.boost_btn.isChecked(), "boost stuck on"
+    assert "hold" in perf.boost.boost_btn.text(), perf.boost.boost_btn.text()
+    assert perf.boost.boost_btn.styleSheet() == "", "hot styling stuck on"
 
     # Leave the payload the screenshots and later checks expect.
     win._refresh(FAKE)
@@ -737,39 +778,40 @@ def check_performance_tab(win) -> None:
                     {"was": "comfort", "now": "turbo"},
                     None) == "Set performance mode to turbo"
 
-    # --- the Devices & keys card mirrors the driver's own attributes ---
+    # --- the Camera & keys card mirrors the driver's own attributes ---
     # The daemon could always write these; the card is the missing
     # front-end, so the mirror and the no-op guard are what needs
     # pinning.
-    assert perf.dev_val["webcam"].text() == "off", \
-        perf.dev_val["webcam"].text()
-    assert perf.dev_btns["webcam"]["off"].isChecked(), "webcam not mirrored"
-    assert perf.dev_btns["fn_key"]["left"].isChecked(), "fn key not mirrored"
-    assert perf.dev_btns["win_key"]["right"].isChecked(), "win key not mirrored"
+    keys = win.devices.keys
+    assert keys.val["webcam"].text() == "off", keys.val["webcam"].text()
+    assert keys.dev_btns["webcam"]["off"].isChecked(), "webcam not mirrored"
+    assert keys.dev_btns["fn_key"]["left"].isChecked(), "fn key not mirrored"
+    assert keys.dev_btns["win_key"]["right"].isChecked(), \
+        "win key not mirrored"
     sent = []
     orig = win.send
     win.send = lambda cmd, tag=None: sent.append(cmd)
     try:
-        perf._device("webcam", "off")            # same value: a no-op
+        keys._device("webcam", "off")            # same value: a no-op
         assert sent == [], f"a no-op sent {sent}"
-        perf._device("webcam", "on")
+        keys._device("webcam", "on")
         assert sent == [{"cmd": "set", "key": "webcam", "value": "on"}], \
             f"unexpected sends: {sent}"
-        perf._device("fn_key", "right")
+        keys._device("fn_key", "right")
         assert sent[-1] == {"cmd": "set", "key": "fn_key", "value": "right"}
     finally:
         win.send = orig
     # an attribute the firmware does not have: "?" and dead, with the why
     st = {**FAKE, "super_battery": None}
     win._refresh(st)
-    assert perf.dev_val["super_battery"].text() == "?"
-    assert not perf.dev_btns["super_battery"]["on"].isEnabled()
+    assert win.power.superbat.val.text() == "?"
+    assert not win.power.superbat.buttons["on"].isEnabled()
     assert "does not expose" in \
-        perf.dev_btns["super_battery"]["on"].toolTip()
+        win.power.superbat.buttons["on"].toolTip()
     # offline: every device button goes dead like every other writer
     win.online = False
     win._refresh(FAKE)
-    assert not perf.dev_btns["webcam"]["on"].isEnabled()
+    assert not keys.dev_btns["webcam"]["on"].isEnabled()
     win.online = True
     win._refresh(FAKE)
 
@@ -782,19 +824,19 @@ def check_graphics(win) -> None:
     in the right places and *says why* - a greyed-out button with no reason
     reads as a bug.
     """
-    perf = win.perf
+    gfx = win.devices.gfx
 
     # --- a machine already in discrete: both facts shown, switch offered ---
     win.online = True
     win._refresh(FAKE)
-    assert perf.gfx_rows["running now"].text() == "Discrete (NVIDIA only)", \
-        perf.gfx_rows["running now"].text()
-    assert perf.gfx_rows["at next boot"].text() == "Discrete (NVIDIA only)"
-    assert perf.gfx_buttons["discrete"].isChecked()
-    assert not perf.gfx_buttons["hybrid"].isChecked()
-    assert perf.gfx_buttons["hybrid"].isEnabled()
-    assert perf.gfx_warn.isHidden(), "warned when all is well"
-    assert not perf.gfx_revert.isEnabled(), "undo offered with no backup"
+    assert gfx.gfx_rows["running now"].text() == "Discrete (NVIDIA only)", \
+        gfx.gfx_rows["running now"].text()
+    assert gfx.gfx_rows["at next boot"].text() == "Discrete (NVIDIA only)"
+    assert gfx.gfx_buttons["discrete"].isChecked()
+    assert not gfx.gfx_buttons["hybrid"].isChecked()
+    assert gfx.gfx_buttons["hybrid"].isEnabled()
+    assert gfx.gfx_warn.isHidden(), "warned when all is well"
+    assert not gfx.gfx_revert.isEnabled(), "undo offered with no backup"
     assert win.dash.mode_rows["Graphics"].text() == "Discrete", \
         win.dash.mode_rows["Graphics"].text()
 
@@ -803,11 +845,11 @@ def check_graphics(win) -> None:
                                        "requested": "hybrid",
                                        "var_mode": "hybrid",
                                        "reboot_required": True}})
-    assert perf.gfx_rows["running now"].text() == "Discrete (NVIDIA only)"
-    assert "Hybrid" in perf.gfx_rows["at next boot"].text()
-    assert "reboot" in perf.gfx_rows["at next boot"].text()
-    assert perf.gfx_buttons["hybrid"].isChecked()
-    assert not perf.gfx_warn.isHidden() and "reboot" in perf.gfx_warn.text()
+    assert gfx.gfx_rows["running now"].text() == "Discrete (NVIDIA only)"
+    assert "Hybrid" in gfx.gfx_rows["at next boot"].text()
+    assert "reboot" in gfx.gfx_rows["at next boot"].text()
+    assert gfx.gfx_buttons["hybrid"].isChecked()
+    assert not gfx.gfx_warn.isHidden() and "reboot" in gfx.gfx_warn.text()
     # Both the tile row and the dashboard say a reboot is outstanding -
     # "Hybrid" alone would claim the switch had already happened.
     assert win.dash.mode_rows["Graphics"].text() == "Hybrid after reboot", \
@@ -815,9 +857,9 @@ def check_graphics(win) -> None:
 
     # --- disabled by config: buttons dead, and the config is named ---
     win._refresh({**FAKE, "graphics": {**FAKE["graphics"], "enabled": False}})
-    assert not perf.gfx_buttons["hybrid"].isEnabled()
-    assert not perf.gfx_warn.isHidden()
-    assert "AllowMuxSwitch" in perf.gfx_warn.text(), perf.gfx_warn.text()
+    assert not gfx.gfx_buttons["hybrid"].isEnabled()
+    assert not gfx.gfx_warn.isHidden()
+    assert "AllowMuxSwitch" in gfx.gfx_warn.text(), gfx.gfx_warn.text()
 
     # --- the variable's capability bit says no discrete: exactly that one
     # button is dead, with the reason on show, and hybrid stays live.  The
@@ -832,15 +874,15 @@ def check_graphics(win) -> None:
                                        "var_three_mode": True,
                                        "caps": {"discrete": False,
                                                 "integrated": True}}})
-    assert perf.gfx_buttons["hybrid"].isEnabled()
-    assert not perf.gfx_buttons["discrete"].isEnabled()
-    assert "discrete mode" in perf.gfx_warn.text(), perf.gfx_warn.text()
+    assert gfx.gfx_buttons["hybrid"].isEnabled()
+    assert not gfx.gfx_buttons["discrete"].isEnabled()
+    assert "discrete mode" in gfx.gfx_warn.text(), gfx.gfx_warn.text()
 
     # --- offline: dead, and the daemon is named as the reason ---
     win.online = False
     win._refresh(FAKE)
-    assert not perf.gfx_buttons["hybrid"].isEnabled()
-    assert "offline" in perf.gfx_warn.text(), perf.gfx_warn.text()
+    assert not gfx.gfx_buttons["hybrid"].isEnabled()
+    assert "offline" in gfx.gfx_warn.text(), gfx.gfx_warn.text()
 
     # --- the daemon's own sentence is what gets announced ---
     win.online = True
@@ -854,8 +896,8 @@ def check_graphics(win) -> None:
 
 
 def check_frequency_page(win) -> None:
-    """The all-core frequency page: pending-vs-applied, the quick slots,
-    and the settings gate that removes the page from the sidebar."""
+    """The frequency card: pending-vs-applied, the quick slots, and the
+    settings gate that hides the card from the Performance page."""
     f = win.cpu
     # The FAKE payload says every core sits at 4.00 GHz.
     assert f.rows["limit at"].text().startswith("4.00"), \
@@ -914,25 +956,26 @@ def check_frequency_page(win) -> None:
     assert f._slot_khz(0) is None, "slot did not clear"
     f.slider.setValue(4_000_000 // gui.FREQ_STEP_KHZ)
 
-    # The Settings gate: hiding the section removes it from the sidebar and
-    # the shortcuts, and showing it returns exactly one entry.
+    # The Settings gate: hiding the card removes it from the Performance
+    # page without touching the sidebar (it is a card on a page now, not
+    # a section), and showing it brings back exactly one card.
     n0 = len(win.sidebar._entries)
     win.set_section_visible("freq", False)
-    assert len(win.sidebar._entries) == n0 - 1
-    assert all(t != "Frequency" for t, _g, _i in win.sidebar._entries)
+    assert win.perf.freq.isHidden(), "the frequency card is still shown"
+    assert len(win.sidebar._entries) == n0, "the sidebar must not change"
     win.set_section_visible("freq", True)
-    assert len(win.sidebar._entries) == n0
+    assert not win.perf.freq.isHidden()
     assert win.settings.sec_freq.isChecked()
 
 
 def check_undervolt_page(win) -> None:
-    """The undervolt page: offsets shown from the daemon's own read, the
+    """The undervolt card: offsets shown from the daemon's own read, the
     BIOS warning never disappears, and the startup set is honest."""
     u = win.uv
     assert u.planes["core"].value() == -80
     assert u.planes["cache"].value() == -60
     assert "Overclocking Lock" in u.notice.text(), \
-        "the BIOS unlock warning is the page's safety caution and must stay"
+        "the BIOS unlock warning is the card's safety caution and must stay"
     assert u.apply_btn.isEnabled() and u.startup_save.isEnabled()
     # No startup set: the row says so and Remove cannot be clicked.
     assert u.startup_values() is None
@@ -995,10 +1038,10 @@ def check_undervolt_page(win) -> None:
 
 def check_overdrive_card(win) -> None:
     """Panel overdrive: the Dragon Center toggle, honest when unsupported."""
-    assert win.perf.od_val.text() == "off", win.perf.od_val.text()
-    assert win.perf.od_buttons["off"].isChecked()
-    assert win.perf.od_buttons["on"].isEnabled()
-    assert not win.perf.od_note.isVisible(), \
+    assert win.devices.panel.od_val.text() == "off", win.devices.panel.od_val.text()
+    assert win.devices.panel.od_buttons["off"].isChecked()
+    assert win.devices.panel.od_buttons["on"].isEnabled()
+    assert not win.devices.panel.note.isVisible(), \
         "FAKE says the model supports overdrive; there is no caveat to show"
 
     # A model that has no proven register keeps the reading but refuses
@@ -1006,11 +1049,11 @@ def check_overdrive_card(win) -> None:
     fake = dict(FAKE)
     fake["overdrive"] = {"supported": False, "on": None}
     win._refresh(fake)
-    assert win.perf.od_buttons["on"].isEnabled() is False
-    assert "model file" in win.perf.od_note.text()
+    assert win.devices.panel.od_buttons["on"].isEnabled() is False
+    assert "model file" in win.devices.panel.note.text()
     # isHidden, not isVisible: this check can run while another page is
     # showing, and a widget on a background page is never "visible".
-    assert not win.perf.od_note.isHidden(), "the unsupported note must show"
+    assert not win.devices.panel.note.isHidden(), "the unsupported note must show"
     win._refresh(FAKE)
 
 
@@ -1030,7 +1073,7 @@ def check_dashboard_facts(win) -> None:
     assert "67% of new" not in sub, sub
     # The Battery page's detail line carries the same health plus the
     # cycle count a tracking firmware reports.
-    info = win.batt.info.text()
+    info = win.power.battery.info.text()
     assert "health ≈ 91% of design" in info, info
     assert "37 cycles" in info, info
     # The fan cards show RPM as the number and duty as the bar, and no
@@ -1087,13 +1130,14 @@ def check_dashboard_facts(win) -> None:
     # repeated the bar in words.
     assert win.dash.memory.sub.text() == "of 16.0 GiB", \
         win.dash.memory.sub.text()
-    assert win.dash.memory.bar.value() == 375, win.dash.memory.bar.value()
+    assert abs(win.dash.memory.meter.frac() - 0.375) < 1e-9, \
+        win.dash.memory.meter.frac()
     # The load tile: busy% as the number and the bar, the kernel's own
     # 1-minute load average as the sub-line.
     assert win.dash.cpu_load.value.text() == "38%", \
         win.dash.cpu_load.value.text()
-    assert win.dash.cpu_load.bar.value() == 375, \
-        win.dash.cpu_load.bar.value()
+    assert abs(win.dash.cpu_load.meter.frac() - 0.375) < 1e-9, \
+        win.dash.cpu_load.meter.frac()
     assert "1-min load 1.24" in win.dash.cpu_load.sub.text(), \
         win.dash.cpu_load.sub.text()
     # Busy% needs two daemon-side samples; the first poll honestly has
@@ -1133,6 +1177,140 @@ def check_dashboard_facts(win) -> None:
     assert win.dash.cpu_hz.value.text() == "?", win.dash.cpu_hz.value.text()
     assert win.dash.memory.value.text() == "?", win.dash.memory.value.text()
     win._refresh(FAKE)
+
+
+def check_meter_states(win) -> None:
+    """The Meter's three states and its scale: the bar bugs this rebuild
+    fixed, pinned so they cannot return.
+
+    The old QProgressBar painted "no data" as an empty track (which read
+    as 0%), scaled the CPU bar to the hardware maximum (so a capped
+    machine could never fill it and idle sat near zero), and put
+    temperatures on a 0..100 axis where idle and load both hovered
+    mid-track.  A bar with a user-chosen ceiling now carries that ceiling
+    as a tick, which is what makes a bar that sits still read as
+    intentional.
+    """
+    win._refresh(FAKE)
+    # A temperature fills against the 30..90 band scale, not 0..100.
+    got = win.dash.cpu.meter.frac()
+    want = ((62 - gui.TEMP_METER_MIN)
+            / (gui.TEMP_METER_MAX - gui.TEMP_METER_MIN))
+    assert abs(got - want) < 1e-9, (got, want)
+    # The frequency bar carries the applied cap as its tick and fills
+    # against the hardware maximum: 3.5 GHz of a 5 GHz chip with a 4 GHz
+    # cap is 70% full with a notch at 80%.
+    assert win.dash.cpu_hz.meter.tick() == 0.8, \
+        win.dash.cpu_hz.meter.tick()
+    assert win.dash.cpu_hz.meter.frac() == 0.7, \
+        win.dash.cpu_hz.meter.frac()
+    # The battery bar carries the charge limit as its tick.
+    assert win.dash.battery.meter.tick() == 0.6, \
+        win.dash.battery.meter.tick()
+    # The GPU clock has no published ceiling to fill against: no meter
+    # at all, which is honest, where the old empty track read as a dead
+    # bar.  The sparkline is the tile's movement.
+    assert win.dash.gpu_hz.meter.frac() is None
+    assert win.dash.gpu_hz.meter.isHidden(), "no-data must hide the meter"
+    assert not win.dash.gpu_hz.spark.isHidden(), "the GPU trend is missing"
+    # No reading at all: hidden meter, an honest "?" and a reason.
+    st = dict(FAKE, sys={"cpu_cur_khz": None, "cpuinfo_max_khz": None,
+                         "gpu": None, "mem": None})
+    win._refresh(st)
+    assert win.dash.memory.meter.isHidden()
+    assert win.dash.memory.value.text() == "?"
+    # The fan cards carry no duty bar at all: the RPM number and its trend
+    # are the whole reading, whether or not the EC publishes a duty.  (A
+    # missing duty used to hide the meter; the removal makes that the
+    # permanent, deliberate state rather than the no-data case.)
+    st = dict(FAKE)
+    st["cpu"] = dict(FAKE["cpu"], fan_pct=None)
+    win._refresh(st)
+    assert win.dash.cpu_rpm.value.text() == "2,290"
+    assert win.dash.cpu_rpm.meter.isHidden()
+    assert not win.dash.cpu_rpm.spark.isHidden()
+    win._refresh(FAKE)
+    for card in (win.dash.cpu_rpm, win.dash.gpu_rpm):
+        assert card.meter.isHidden(), "the fan duty bar is gone for good"
+        assert not card.spark.isHidden(), "the RPM trend line stays"
+
+
+def check_curve_presets(win) -> None:
+    """Every preset shape must be a legal curve, and a click must load it
+    into the editor as an unsaved edit (never a write)."""
+    for name, shape in gui.CURVE_PRESETS.items():
+        gui.core.check_curve(shape["temps"], shape["speeds"])  # raises
+    card = win.perf.curves["gpu"]
+    sent = []
+    orig = win.send
+    win.send = lambda cmd, tag=None: sent.append(cmd)
+    try:
+        card._preset("quiet")
+        assert card.unsaved, "a preset is an edit, and must show as pending"
+        assert card.state["temps"] == list(gui.CURVE_PRESETS["quiet"]["temps"])
+        assert sent == [], "a preset click must not write anything"
+        assert "unsaved" in card.pending.pending.text().lower()
+        card._revert()
+        assert not card.unsaved, "revert must drop the preset edit"
+    finally:
+        win.send = orig
+    win._refresh(FAKE)
+
+
+def check_half_width(win) -> None:
+    """Every page fits at half a laptop panel: 960x1080, sidebar open.
+
+    Half a display is how this window actually gets used, beside a
+    browser or a terminal, and the reference machine's panel is
+    1920x1080, so half is 960 px.  The Performance page once demanded
+    about 1050 px (two fan-curve cards side by side) and grew a
+    horizontal scrollbar there, which is the one navigation nobody
+    thinks to look for.  Pinned here: no page scrolls sideways, no
+    visible widget crosses its viewport's right edge, and the
+    PairLayouts that make that true really do stack at half width and
+    sit side by side on a wide window.
+    """
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QScrollArea, QWidget
+
+    app = QApplication.instance()
+    sidebar_was = win.sidebar.isVisible()
+    old_size = win.size()
+    win.sidebar.setVisible(True)
+    win.resize(960, 1080)
+    app.processEvents()
+    try:
+        for i in range(win.tabs.count()):
+            win.tabs.setCurrentIndex(i)
+            app.processEvents()
+            sa = win.tabs.widget(i)
+            assert isinstance(sa, QScrollArea)
+            name = win.tabs.tabText(i)
+            assert sa.horizontalScrollBar().maximum() == 0, \
+                f"{name} needs a horizontal scrollbar at half width"
+            vp = sa.viewport()
+            vw = vp.width()
+            for w in sa.widget().findChildren(QWidget):
+                if not w.isVisible():
+                    continue
+                right = w.mapTo(vp, QPoint(0, 0)).x() + w.width()
+                assert right <= vw + 2, \
+                    f"{name}: {w.objectName() or w.metaObject().className()} " \
+                    f"ends at {right} px, past the {vw} px viewport"
+        # The mechanism, not just the symptom: the curve pair stacks at
+        # half width and goes side by side once both cards fit.
+        win.tabs.setCurrentIndex(1)
+        app.processEvents()
+        assert win.perf.curve_row.stacked, \
+            "the two curve cards must stack when half a panel cannot fit both"
+        win.resize(1600, 1000)
+        app.processEvents()
+        assert not win.perf.curve_row.stacked, \
+            "the two curve cards must sit side by side on a wide window"
+    finally:
+        win.resize(old_size)
+        win.sidebar.setVisible(sidebar_was)
+        app.processEvents()
 
 
 def check_nvml_tile(win) -> None:
@@ -1280,8 +1458,8 @@ def check_tray_menu(win) -> None:
     # The CPU frequency quick slots: stored ones appear labelled with their
     # value, the empty ones leave, the cap the machine is actually at is
     # checked, and Full speed is there to lift the cap back.  The values
-    # come from the Frequency page's own QSettings keys, so the tray can
-    # never disagree with the page about what slot 1 holds.
+    # come from the frequency card's own QSettings keys, so the tray can
+    # never disagree with the card about what slot 1 holds.
     win._qs.setValue("freq/slot1", 4_000_000)       # the cap FAKE reports
     win._qs.setValue("freq/slot2", 2_500_000)
     win._refresh(FAKE)
@@ -1408,26 +1586,42 @@ def check_accent_switch(app, win) -> None:
     assert st.accent_btns[gui.ACCENT_DEFAULT].isChecked()
 
 
-def check_settings_persistence(app) -> None:
+def check_settings_persistence(app, win) -> None:
     """Geometry and the open tab survive a real close - and nothing else does.
 
     The second half matters as much as the first: hide-to-tray must NOT
     persist (a hidden window's tab is not a choice the user made), and a
     saved index that has since fallen out of range must be ignored rather
     than clamped into some tab they never opened.
+
+    The precondition is made true rather than hoped for.  Checks before
+    this one legitimately write settings (the sidebar toggle, the
+    advanced-cards gate, the freq slots), and Qt 6 flushes a dirty
+    QSettings cache on the next event-loop turn, so by the time this
+    runs there can be a file with those keys in it - check_half_width
+    turns the event loop, and its arrival is what exposed this.  The
+    invariant that actually matters is stronger than "no file existed":
+    STARTUP ALONE must create no file, so the scratch file is flushed
+    (emptying the cache, so a later flush cannot resurrect it) and
+    deleted, and a full build + show + event-loop turn must still not
+    bring it back.
     """
     conf = os.path.join(os.environ["XDG_CONFIG_HOME"],
                         "msi-control", "msi-control.conf")
-    assert not os.path.exists(conf), f"stale config leaked in: {conf}"
+    win._qs.sync()
+    if os.path.exists(conf):
+        os.remove(conf)
 
     probe = gui.MainWindow()
     probe.poll.stop()
     probe.online = True
     probe._refresh(FAKE)
-    probe.tabs.setCurrentIndex(5)       # Battery
+    probe.tabs.setCurrentIndex(2)       # Power
     probe.tray = None                   # the tray branch deliberately skips save
     probe.show()
     app.processEvents()
+    assert not os.path.exists(conf), \
+        "startup (or a mere refresh) created the settings file"
     probe.close()
     app.processEvents()
     assert os.path.exists(conf), f"closeEvent saved nothing to {conf}"
@@ -1435,11 +1629,9 @@ def check_settings_persistence(app) -> None:
     again = gui.MainWindow()
     again.poll.stop()
     try:
-        # Five visible pages sit in front of Battery now (Frequency and
-        # Undervolt joined between Performance and Fans), so 5 is Battery.
-        assert again.tabs.currentIndex() == 5, \
+        assert again.tabs.currentIndex() == 2, \
             f"tab not restored (got {again.tabs.currentIndex()})"
-        assert again.tabs.tabText(5) == "Battery", \
+        assert again.tabs.tabText(2) == "Power", \
             again.tabs.tabText(again.tabs.currentIndex())
         assert again._qs.value("geometry") is not None, "geometry not saved"
 
@@ -1680,10 +1872,10 @@ def check_offline_disables_writes(win) -> None:
     assert not win.settings.selftest_btn.isEnabled(), \
         "self-test live offline"
     assert not win.cpu.apply_btn.isEnabled(), "frequency Apply live offline"
-    assert not win.perf.od_buttons["on"].isEnabled(), \
+    assert not win.devices.panel.od_buttons["on"].isEnabled(), \
         "overdrive On live offline"
     assert "daemon is offline" in win.uv.notice.text(), \
-        "the undervolt page must say why its controls are dead"
+        "the undervolt card must say why its controls are dead"
 
     win.online = True
     win._refresh(FAKE)
@@ -1710,7 +1902,10 @@ def main() -> int:
     # happened to end on, and it would make this suite depend on leftovers
     # from an earlier run.  Redirect XDG_CONFIG_HOME to a scratch dir
     # before anything constructs a QSettings, and drop any stale file from
-    # a previous run so check_settings_persistence() starts from nothing.
+    # a previous run; check_settings_persistence makes its own "no file"
+    # precondition true by flushing and clearing the scratch, because the
+    # checks before it legitimately write settings and Qt 6 flushes a
+    # dirty cache on the next event-loop turn.
     cfg = os.path.join(outdir, "_xdg_config")
     os.makedirs(cfg, exist_ok=True)
     stale_conf = os.path.join(cfg, "msi-control", "msi-control.conf")
@@ -1759,9 +1954,10 @@ def main() -> int:
     assert win.dash.battery.value.text() == "67%"
     assert win.dash.mode_rows["Performance"].text() == "comfort"
     assert win.dash.mode_rows["Charge limit"].text() == "60%"
-    assert win.fans.curve_state["cpu"]["temps"] == [58, 63, 68, 73, 78, 83]
-    assert win.fans.canvases["cpu"].ghost is not None, "factory ghost missing"
-    assert win.batt.slider.value() == 60
+    cpu_curve = win.perf.curves["cpu"]
+    assert cpu_curve.state["temps"] == [58, 63, 68, 73, 78, 83]
+    assert cpu_curve.canvas.ghost is not None, "factory ghost missing"
+    assert win.power.charge.slider.value() == 60
 
     # Behaviour a screenshot cannot show: contrast ratios, the pending-vs-
     # applied battery state machine, keyboard access to the curve editor,
@@ -1775,6 +1971,9 @@ def main() -> int:
     check_type_scale(win)
     check_control_sizes(win)
     check_dashboard_facts(win)
+    check_meter_states(win)
+    check_curve_presets(win)
+    check_right_now_links(win)
     check_nvml_tile(win)
     check_tray_icon(win)
     check_tray_menu(win)
@@ -1788,13 +1987,15 @@ def main() -> int:
     check_selftest_card(win)
     check_action_messages(win)
     check_offline_disables_writes(win)
+    check_half_width(win)
+    print("  half-width layout: OK")
     print("  behaviour checks: OK")
 
     # Last: it opens and closes extra windows, and must not disturb `win`.
     # The accent switch comes after the persistence check for the same
     # reason the tray one does: writing QSettings is what creates the
     # file, and that check asserts it starts out absent.
-    check_settings_persistence(app)
+    check_settings_persistence(app, win)
     print("  settings persistence: OK")
     check_accent_switch(app, win)
     print("  accent presets: OK")

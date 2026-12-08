@@ -56,7 +56,7 @@ and GUI are unprivileged clients.
   write by reading it back**.
 * **`src/msi-control`**: stdlib-only CLI. Reads work without the daemon
   (plain sysfs); writes need it.
-* **`src/msi-control-gui`**: PySide6 GUI, eight sections. Never privileged, never
+* **`src/msi-control-gui`**: PySide6 GUI, six sections. Never privileged, never
   touches sysfs. All daemon traffic runs on one worker thread.
 * **`src/msi_control.py`**: the model registry, the EC register map,
   validation, protocol and paths. Single source of truth so daemon/CLI/GUI can
@@ -462,28 +462,30 @@ shown at a time, each page wrapped in a scroll area:
 Header   brand · connection pill · Refresh · Quit
 Banner   shown only when the daemon is offline (read-only warning)
 ─────────────────────────────────────────────────────────────
-Sidebar  Dashboard Performance Frequency Undervolting Fans
-         Battery Profiles Settings
+Sidebar  Dashboard Performance Power Devices Profiles Settings
          (tucks away whole: the header chevron or Ctrl+B; a window
          preference, remembered like the geometry)
 NavStack the visible page
 Status   transient actions (left) · daemon + firmware (right, permanent)
 ```
 
+The sections follow what a person decides, not which kernel interface a knob
+talks to: everything "make it fast or quiet" is one Performance page whether
+it reaches the EC (shift, fan curves), cpufreq (the frequency limit) or the
+OC mailbox (undervolting).
+
 | Section | Contents |
 |---|---|
-| Dashboard | 9 stat tiles, one height and equal columns at any window size: CPU/GPU temp (the EC's own sensor; colour carries the 65/80/90 band, no word chip), CPU/GPU fan (RPM number, duty bar, no caption, accent: a fan is not a temperature), CPU speed ("limit at" beside the running speed), CPU load (busy% with the 1-min load average), GPU speed in GHz (with its source named), memory (used of total) + Battery + Right now + System |
-| Performance | shift mode buttons + Cooler Boost + **Graphics mode (MUX)** + panel overdrive (model-gated) + **Devices & keys**: webcam, fn/win key swap, super battery, one button per choice, dead with the reason when the firmware does not expose one |
-| Frequency | all-core max-frequency slider + four quick slots (a slot click applies immediately) + the per-core "running now" readout (one number when every core agrees, the honest list when they do not) + a "turbo boost" row that names a kernel-side disable instead of letting the lowered ceiling read as the app's limit; values reset at reboot |
-| Undervolting | five plane offsets + Apply/Reset + the permanent BIOS-unlock notice + the app-startup set |
-| Fans | fan mode + draggable CPU/GPU curve canvases with factory ghost |
-| Battery | charge-limit slider + 60/80/100 presets + Apply/Revert |
+| Dashboard | 9 stat tiles, one height and equal columns at any window size: CPU/GPU temp (the EC's own sensor; colour carries the 65/80/90 band, no word chip; the meter is scaled 30..90 °C so idle and load sit in visibly different places), CPU/GPU fan (RPM number with its three-minute trend line, no duty bar: the duty is the firmware's target, not a speed, and the RPM already says how fast the fan turns; accent: a fan is not a temperature), CPU speed (meter filled against the hardware maximum with the applied cap drawn as its tick), CPU load (busy% with the 1-min load average), GPU speed in GHz (its source named; no meter, there is no published ceiling to fill against, but a sparkline carries the trend), memory (used of total) + Battery (meter with the charge limit as its tick) + Right now + System. Every tile also carries a three-minute sparkline, and every "Right now" row is a link to the page that owns the setting |
+| Performance | shift mode + fan mode as segmented controls + Cooler Boost (the one oversized control) + the two draggable fan-curve canvases (factory ghost, preset shapes, drag bubbles, a table labelled by meaning: speeds above the thresholds they trigger) + the CPU frequency limit and undervolting as advanced cards. The shift/fan-mode pair and the two curve cards sit in `PairLayout`s: side by side while both cards' own minimums fit the width, stacked when they do not, so the page never grows a horizontal scrollbar at half a panel (see `check_half_width`) |
+| Power | charge-limit slider + 60/80/100 presets + Apply/Revert + the battery's health + super battery (dead with the reason when the firmware does not expose it) |
+| Devices | **Graphics mode (MUX)** + panel overdrive (model-gated) + **Camera & keys**: webcam, fn/win key swap, one segment per choice, dead with the reason when the firmware does not expose one |
 | Profiles | built-in + saved bundles, save/delete |
-| Settings | sections on/off, daemon state, re-apply, factory capture, hardware self-test (runs `selftest`, renders the per-check lines, keeps the paste-ready markdown behind Copy), accent presets (live re-style + sidebar rebuild), full config, raw EC console |
+| Settings | Application half: appearance (accent presets), tray icon, startup, advanced-tuning cards on/off; then a Diagnostics half: daemon state, re-apply, factory capture, hardware self-test (runs `selftest`, renders the per-check lines, keeps the paste-ready markdown behind Copy), full config, raw EC console |
 
-The Frequency and Undervolting sections can be hidden from Settings
-(`QSettings` keys `sections/freq`, `sections/undervolt`; a hidden section
-also disappears from the sidebar and the `Ctrl+N` shortcuts skip it), for
+The frequency and undervolt cards can be hidden from Settings
+(`QSettings` keys `sections/freq`, `sections/undervolt`; a hidden card
+leaves the Performance page, and the sidebar is unchanged), for
 users who do not undervolt. The undervolt startup set lives in `QSettings`
 too (`undervolt/startup`) on the app side only: the daemon never persists
 voltages, which is the stability design (§2 of the README's undervolting
@@ -772,6 +774,8 @@ It also pins the things that are invisible by construction:
 | `check_type_scale` | the nine dashboard tiles disagreeing about `TYPE_DISPLAY`, or a card caption that is not `TYPE_CAPTION` bold |
 | `check_sidebar_toggle` | a sidebar that hides but cannot come back without a shortcut nobody remembers: the header chevron must always exist, flip with the state, persist the choice in QSettings, and be wired to Ctrl+B |
 | `check_control_sizes` | one control that is 10 px taller than its neighbour, the battery `Apply` bug, which is invisible as a bug in a screenshot because it just looks like the button is emphasised; plus the Dashboard's tiles no longer sharing one height and its columns no longer lining up, the wrapped-sub-line and wide-value bugs |
+| `check_meter_states` | the bar bugs this rebuild fixed: "no data" painted as an empty track (which reads as 0%), temperatures on a 0..100 axis where idle and load both sit mid-track, a CPU bar that can never pass the applied cap, or a missing ceiling tick on the battery's meter |
+| `check_curve_presets` | a preset shape the EC would refuse (each is validated through `check_curve`), or a preset click that writes instead of loading an unsaved edit |
 | the battery-chip cases in `check_dashboard_facts` | a chip colour policy that is a decision, not a reading, pinned so it cannot quietly change |
 
 **`make check`** runs the offline suite, the GUI smoke test and a syntax check
